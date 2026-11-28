@@ -1,0 +1,492 @@
+{
+  "enabled": true,
+  "lastBias": "BUY",
+  "biasChangedAt": "2026-11-25T08:54:20.860Z",
+  "activeTrade": {
+    "ticketId": "6814206",
+    "direction": "BUY",
+    "lotSize": 0.01,
+    "entryPrice": 3664.71,
+    "slPrice": 3655.51,
+    "tpPrice": 3683.86,
+    "slUsd": 9.45,
+    "tpUsd": 18.9,
+    "slDistanceUsd": 9.45,
+    "tpDistanceUsd": 18.9,
+    "anchorType": "OB",
+    "openedAt": "2026-11-27T12:51:32.675Z",
+    "setupSummary": "BUY Intraday M15 [MSS + Killzone]",
+    "confluenceScore": 76,
+    "floatingUsd": 0,
+    "sessionLabel": "London",
+    "beApplied": false,
+    "beAppliedAt": null,
+    "beTriggerPrice": 3674.16,
+    "beLockPrice": 3664.96,
+    "earlyCutSignalActive": false
+  },
+  "pendingBrokerMatchAtMs": 0,
+  "pendingExpectedDirection": "BUY",
+  "pendingExpectedLot": 0.01,
+  "pendingExpectedSl": 3655.51,
+  "pendingExpectedTp": 3683.86,
+  "trackedTicketIds": [
+    "384687698801065984",
+    "6814206"
+  ],
+  "stats": {
+    "totalTrades": 0,
+    "wins": 0,
+    "losses": 0,
+    "be": 0,
+    "netPnlUsd": 0,
+    "consecutiveLosses": 0
+  },
+  "adaptiveMinScoreBoost": 0,
+  "adaptiveGuardNote": "Mode standar aktif: patuhi bias ADX/DMS M15, konfluensi ICT (Sweep/MSS/OB/FVG/OTE), dan gerbang VETO AI Indikator.",
+  "lastEntryAtMs": 1795783892675,
+  "lastBoostDecayAtMs": 1795783892675,
+  "boostDecaySteps": 0,
+  "lastBoostDecayAtIso": null,
+  "reviewHoldUntilMs": 0,
+  "lastReviewBubble": null,
+  "postLossCooldownUntilMs": 0,
+  "lastOrderAttemptAtMs": 1795783892675,
+  "lastEarlyCutAttemptAtMs": 0,
+  "lastVetoLogSig": "BUY|[MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.28 (1.20x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.20x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad.|Spread $0.50 melebihi batas sesi $0.48.",
+  "lastProposalLogSig": "BUY|BUY Intraday M15 [MSS + Killzone]|OB|CAPPED_MAX_ATR|29929731",
+  "lastSlCapLogSig": "BUY|OB|66.86|9.45|9976577",
+  "lastToleranceLogSig": "",
+  "lastQnaSessionKey": "London",
+  "lastQnaStructureSig": "BUY|FULL_CONFLUENCE|BULLISH|M15 HH_HL · BOS_BULL · H1 HH_HL",
+  "qnaSessionId": "qna-1795783497827",
+  "qnaTriggerReason": "Sinkronisasi Awal Intraday M15 (BUY · London)",
+  "qnaStartedAtMs": 1795783497827,
+  "qnaEndsAtMs": 1795783587827,
+  "qnaCooldownUntilMs": 1795783887827,
+  "lastQnaEndLoggedId": "qna-1795783497827",
+  "recentAudits": [],
+  "recentLogs": [
+    {
+      "id": "ring-1795598798354-4lde",
+      "timestamp": "09.26.38",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + FVG-Tap + OTE + Killzone] (Skor 92/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.04 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795598806333-fho9",
+      "timestamp": "09.26.46",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + FVG-Tap + OTE + Killzone] (Skor 92/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $9.95 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795598814498-lbh2",
+      "timestamp": "09.26.54",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + FVG-Tap + OTE + Killzone] (Skor 92/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $9.96 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795598822658-fzup",
+      "timestamp": "09.27.02",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.89 (1.23x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.23x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795598830649-xtbt",
+      "timestamp": "09.27.10",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + FVG-Tap + OTE + Killzone] (Skor 92/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $9.98 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795598845838-6qd1",
+      "timestamp": "09.27.25",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $9.98 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795598854963-eg3i",
+      "timestamp": "09.27.34",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + FVG-Tap + OTE + Killzone] (Skor 92/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $9.96 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795598863060-4co3",
+      "timestamp": "09.27.43",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + FVG-Tap + OTE + Killzone] (Skor 92/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $9.96 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795598871041-ys3j",
+      "timestamp": "09.27.51",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $9.98 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795598879382-e6tm",
+      "timestamp": "09.27.59",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + FVG-Tap + OTE + Killzone] (Skor 92/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $9.98 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795598887533-jvot",
+      "timestamp": "09.28.07",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + FVG-Tap + OTE + Killzone] (Skor 92/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.00 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795598900077-l1me",
+      "timestamp": "09.28.20",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.00 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795598911421-dxzr",
+      "timestamp": "09.28.31",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.00 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795598919860-cj35",
+      "timestamp": "09.28.39",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $9.99 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795598927963-xhc3",
+      "timestamp": "09.28.47",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.01 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795598936070-tk91",
+      "timestamp": "09.28.56",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.01 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795598944154-q5li",
+      "timestamp": "09.29.04",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.10 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795598960248-9a8j",
+      "timestamp": "09.29.20",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.06 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795598968338-rw88",
+      "timestamp": "09.29.28",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.05 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795598976702-g5co",
+      "timestamp": "09.29.36",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.04 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795598986352-5pft",
+      "timestamp": "09.29.46",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.01 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795598992900-85o7",
+      "timestamp": "09.29.52",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.03 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599008803-2o3k",
+      "timestamp": "09.30.08",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.90 (1.23x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.23x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599017001-qzyu",
+      "timestamp": "09.30.17",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.04 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599025205-vd8d",
+      "timestamp": "09.30.25",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.01 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599033267-an55",
+      "timestamp": "09.30.33",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.00 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599041379-5xoq",
+      "timestamp": "09.30.41",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.01 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599049480-15eh",
+      "timestamp": "09.30.49",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.02 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599057446-m5th",
+      "timestamp": "09.30.57",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.01 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599065515-x3x9",
+      "timestamp": "09.31.05",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.93 (1.24x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.24x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599073465-d1g8",
+      "timestamp": "09.31.13",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + FVG-Tap + OTE + Killzone] (Skor 92/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.11 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599081535-whg1",
+      "timestamp": "09.31.21",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.09 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599097685-yl2p",
+      "timestamp": "09.31.37",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.11 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599106270-3bl1",
+      "timestamp": "09.31.46",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.11 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599113749-v1wo",
+      "timestamp": "09.31.53",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.14 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599122559-fu2e",
+      "timestamp": "09.32.02",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + FVG-Tap + OTE + Killzone] (Skor 92/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.98 (1.24x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.24x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599130547-wm73",
+      "timestamp": "09.32.10",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.36 (1.20x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.20x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599138744-6ixm",
+      "timestamp": "09.32.18",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.31 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599147160-yqb1",
+      "timestamp": "09.32.27",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.32 (1.20x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.20x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599155362-skgc",
+      "timestamp": "09.32.35",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.32 (1.20x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.20x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599163468-hw0i",
+      "timestamp": "09.32.43",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.27 (1.20x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.20x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599171574-eaj5",
+      "timestamp": "09.32.51",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.21 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599179875-lpz6",
+      "timestamp": "09.32.59",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $11.10 (1.24x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.24x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599189940-pmih",
+      "timestamp": "09.33.09",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.27 (1.20x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.20x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599196065-529u",
+      "timestamp": "09.33.16",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.30 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599204106-fo0e",
+      "timestamp": "09.33.24",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.27 (1.20x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.20x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599212188-33b2",
+      "timestamp": "09.33.32",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.26 (1.20x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.20x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599220162-3ajf",
+      "timestamp": "09.33.40",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.22 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599228298-hjdu",
+      "timestamp": "09.33.48",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.24 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599236367-g510",
+      "timestamp": "09.33.56",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.22 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599244745-w7xw",
+      "timestamp": "09.34.04",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.26 (1.20x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.20x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599252783-dijz",
+      "timestamp": "09.34.12",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.24 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599261217-3xal",
+      "timestamp": "09.34.21",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.21 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599269090-u6m5",
+      "timestamp": "09.34.29",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.24 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795599274622-6fd0",
+      "timestamp": "09.34.34",
+      "division": "[RING → AI-VETO]",
+      "message": "Proposal BUY M15 [OB-Retest + FVG-Tap + OTE + Killzone] (Skor 92/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.28 (1.20x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.20x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1795783499669-ue8k",
+      "timestamp": "12.44.59",
+      "division": "[RING-A1 QNA]",
+      "message": "Agent 1 berjalan ke Meja 7 (AI Indikator) untuk QnA sinkronisasi 90 detik · Pemicu: Sinkronisasi Awal Intraday M15 (BUY · London).",
+      "type": "cyber"
+    },
+    {
+      "id": "ring-1795783590373-odyo",
+      "timestamp": "12.46.30",
+      "division": "[RING-A1 QNA]",
+      "message": "Sesi QnA 90 detik Agent 1 ↔ AI Indikator selesai (Sinkronisasi Awal Intraday M15 (BUY · London)). Agent 1 kembali ke Trading Ring · Cooldown 5 menit aktif.",
+      "type": "info"
+    },
+    {
+      "id": "ring-1795783894523-aokt",
+      "timestamp": "12.51.34",
+      "division": "[RING-A6 SL-CAP]",
+      "message": "Penyesuaian SL Anchor OB ($66.86 → $9.45 · 0.72× ATR · Zona RBR ($3659.01)) agar setup BUY valid tetap terukur (RR 1:2 · Auto-Lot 0.01).",
+      "type": "info"
+    },
+    {
+      "id": "ring-1795783894524-8zi8",
+      "timestamp": "12.51.34",
+      "division": "[RING → AI-IND]",
+      "message": "Agent 1–6 melapor BUY Intraday M15 [MSS + Killzone] (Skor 76/60) → AI Indikator APPROVED [AMAN] · Anchor OB (SL CAPPED) SL $9.45 / TP RR 1:2 $18.90 · Auto-Lot 0.01.",
+      "type": "cyber"
+    },
+    {
+      "id": "ring-1795783894553-fhee",
+      "timestamp": "12.51.34",
+      "division": "[RING-EXEC LIVE]",
+      "message": "EKSEKUSI INTRADAY M15 \"ICT-DMS-RING\" BUY 0.01 lot @$3664.96 · Anchor OB SL $3655.51 (-$9.45) · TP RR 1:2 $3683.86 (+$18.90) · BE $3665.21 @ $3674.41 · Tiket #384687698801065984",
+      "type": "success"
+    }
+  ],
+  "lastExecutionError": ""
+}

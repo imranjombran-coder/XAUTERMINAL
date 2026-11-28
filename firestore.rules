@@ -1,0 +1,326 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Helper functions
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isOwner(userId) && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTrade(data, userId) {
+      return data.userId == userId
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 64
+        && data.date is string && data.date.size() > 0 && data.date.size() <= 32
+        && data.direction in ['BUY', 'SELL']
+        && data.entry is number
+        && data.sl is number
+        && data.tp is number
+        && data.lotSize is number && data.lotSize > 0
+        && data.status in ['PENDING', 'PENDING ORDER', 'ACTIVE', 'OPEN', 'WIN', 'LOSS', 'BE']
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 500));
+    }
+
+    function isValidPreferences(data, userId) {
+      return data.userId == userId
+        && data.keys().hasAll(['userId', 'modalIdr', 'riskPercent'])
+        && data.keys().hasOnly([
+          'userId',
+          'modalIdr',
+          'riskPercent',
+          'killSwitchActive',
+          'targetCapitalIdr',
+          'startingCapitalIdr',
+          'lotPerMillionIdr',
+          'maxRiskPercentPerTrade',
+          'enforceRiskCap',
+          'aPlusBoostEnabled',
+          'maxAPlusMultiplier',
+          'manualLotOverride',
+          'updatedAt'
+        ])
+        && data.modalIdr is number && data.modalIdr > 0
+        && data.riskPercent is number && data.riskPercent > 0 && data.riskPercent <= 100
+        && (!('killSwitchActive' in data) || data.killSwitchActive is bool)
+        && (!('targetCapitalIdr' in data) || (data.targetCapitalIdr is number && data.targetCapitalIdr >= 1000000 && data.targetCapitalIdr <= 100000000000))
+        && (!('startingCapitalIdr' in data) || (data.startingCapitalIdr is number && data.startingCapitalIdr >= 50000 && data.startingCapitalIdr <= 10000000000))
+        && (!('lotPerMillionIdr' in data) || (data.lotPerMillionIdr is number && data.lotPerMillionIdr >= 0.005 && data.lotPerMillionIdr <= 0.2))
+        && (!('maxRiskPercentPerTrade' in data) || (data.maxRiskPercentPerTrade is number && data.maxRiskPercentPerTrade >= 1 && data.maxRiskPercentPerTrade <= 50))
+        && (!('enforceRiskCap' in data) || data.enforceRiskCap is bool)
+        && (!('aPlusBoostEnabled' in data) || data.aPlusBoostEnabled is bool)
+        && (!('maxAPlusMultiplier' in data) || (data.maxAPlusMultiplier is number && data.maxAPlusMultiplier >= 1.0 && data.maxAPlusMultiplier <= 2.0))
+        && (!('manualLotOverride' in data) || (data.manualLotOverride is number && data.manualLotOverride >= 0 && data.manualLotOverride <= 100))
+        && (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    function isValidCapitalEntry(data, userId) {
+      return data.userId == userId
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 64
+        && data.date is string && data.date.size() > 0 && data.date.size() <= 32
+        && data.type in ['BASE_BALANCE', 'DEPOSIT', 'WITHDRAW']
+        && data.amountIdr is number && data.amountIdr > 0
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 300));
+    }
+
+    function isValidSessionOcoParam(s) {
+      return s is map
+        && s.keys().size() == 14
+        && s.adxH4 is number && s.adxH1 is number && s.adxM30 is number
+        && s.adxM15 is number && s.adxM5 is number && s.adxM1 is number
+        && s.diffH4 is number && s.diffH1 is number && s.diffM30 is number
+        && s.diffM15 is number && s.diffM5 is number && s.diffM1 is number
+        && s.minScore is number && s.minScore >= 40 && s.minScore <= 100
+        && s.atrMult is number && s.atrMult >= 0.8 && s.atrMult <= 2.0;
+    }
+
+    function isValidAllSessionOcoParams(p) {
+      return p is map
+        && p.keys().size() == 3
+        && p.keys().hasOnly(['Asia', 'London', 'NewYork'])
+        && isValidSessionOcoParam(p.Asia)
+        && isValidSessionOcoParam(p.London)
+        && isValidSessionOcoParam(p.NewYork);
+    }
+
+    function isValidSessionParamShape(p) {
+      return p is map
+        && p.keys().size() == 3
+        && p.keys().hasOnly(['Asia', 'London', 'NewYork'])
+        && p.Asia is map && p.Asia.keys().size() == 14
+        && p.London is map && p.London.keys().size() == 14
+        && p.NewYork is map && p.NewYork.keys().size() == 14;
+    }
+
+    function isValidSessionOrderModes(m) {
+      return m is map
+        && m.keys().size() == 3
+        && m.keys().hasOnly(['Asia', 'London', 'NewYork'])
+        && m.Asia in ['STOP', 'LIMIT']
+        && m.London in ['STOP', 'LIMIT']
+        && m.NewYork in ['STOP', 'LIMIT'];
+    }
+
+    function isValidSessionAdxOperators(o) {
+      return o is map
+        && o.keys().size() == 3
+        && o.keys().hasOnly(['Asia', 'London', 'NewYork'])
+        && o.Asia in ['GTE', 'LTE']
+        && o.London in ['GTE', 'LTE']
+        && o.NewYork in ['GTE', 'LTE'];
+    }
+
+    function isValidSessionBiasMandates(b) {
+      return b is map
+        && b.keys().size() == 3
+        && b.keys().hasOnly(['Asia', 'London', 'NewYork'])
+        && b.Asia in ['AUTO_6TF', 'BULLISH_ONLY', 'BEARISH_ONLY', 'HOLD']
+        && b.London in ['AUTO_6TF', 'BULLISH_ONLY', 'BEARISH_ONLY', 'HOLD']
+        && b.NewYork in ['AUTO_6TF', 'BULLISH_ONLY', 'BEARISH_ONLY', 'HOLD'];
+    }
+
+    function isValidAiAuditor(data, userId) {
+      return data.userId == userId
+        && data.keys().hasAll(['userId', 'aiModel', 'currentParams', 'previousParams', 'reasoning', 'lastAuditAt', 'lastAuditedClosedCount', 'updatedAt'])
+        && data.keys().hasOnly([
+          'userId',
+          'aiModel',
+          'currentParams',
+          'previousParams',
+          'sessionOrderModes',
+          'sessionAdxOperators',
+          'sessionBiasMandates',
+          'auditorLessons',
+          'reasoning',
+          'lastAuditAt',
+          'lastAuditedClosedCount',
+          'updatedAt'
+        ])
+        && data.aiModel in ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']
+        && isValidAllSessionOcoParams(data.currentParams)
+        && isValidSessionParamShape(data.previousParams)
+        && (!('sessionOrderModes' in data) || isValidSessionOrderModes(data.sessionOrderModes))
+        && (!('sessionAdxOperators' in data) || isValidSessionAdxOperators(data.sessionAdxOperators))
+        && (!('sessionBiasMandates' in data) || isValidSessionBiasMandates(data.sessionBiasMandates))
+        && (!('auditorLessons' in data) || (
+          data.auditorLessons is list
+          && data.auditorLessons.size() <= 20
+          && (data.auditorLessons.size() == 0 || (data.auditorLessons[0] is map && 'id' in data.auditorLessons[0] && data.auditorLessons[0].id is string && data.auditorLessons[0].id.size() <= 64))
+        ))
+        && data.reasoning is string && data.reasoning.size() <= 500
+        && data.lastAuditAt is string && data.lastAuditAt.size() <= 64
+        && data.lastAuditedClosedCount is number && data.lastAuditedClosedCount >= 0
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    function isValidTeamDeskParams(p) {
+      return p is map
+        && p.keys().size() == 6
+        && p.keys().hasOnly(['meja1Oco', 'meja2Buy', 'meja3Sell', 'meja4Flip', 'meja5Risk', 'meja6Cleaner'])
+        && p.meja1Oco is map && p.meja1Oco.keys().size() <= 16
+        && p.meja2Buy is map && p.meja2Buy.keys().size() <= 20
+        && p.meja3Sell is map && p.meja3Sell.keys().size() <= 20
+        && p.meja4Flip is map && p.meja4Flip.keys().size() <= 8
+        && p.meja5Risk is map && p.meja5Risk.keys().size() <= 10
+        && p.meja6Cleaner is map && p.meja6Cleaner.keys().size() <= 8;
+    }
+
+    function isValidDeskDirectives(d) {
+      return d is map
+        && d.keys().size() == 6
+        && d.keys().hasOnly(['meja1', 'meja2', 'meja3', 'meja4', 'meja5', 'meja6'])
+        && d.meja1 is string && d.meja1.size() <= 240
+        && d.meja2 is string && d.meja2.size() <= 240
+        && d.meja3 is string && d.meja3.size() <= 240
+        && d.meja4 is string && d.meja4.size() <= 240
+        && d.meja5 is string && d.meja5.size() <= 240
+        && d.meja6 is string && d.meja6.size() <= 240;
+    }
+
+    function isValidSlRiskDirectives(m) {
+      return m is map
+        && m.keys().size() == 2
+        && m.keys().hasOnly(['meja2Buy', 'meja3Sell'])
+        && m.meja2Buy is map && m.meja2Buy.keys().size() <= 6
+        && m.meja3Sell is map && m.meja3Sell.keys().size() <= 6;
+    }
+
+    function isValidAiAuditorLearning(data, userId) {
+      return data.userId == userId
+        && data.keys().hasAll(['userId', 'teamDeskParams', 'deskDirectives', 'teamLessons', 'retroEvaluations', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'teamDeskParams', 'deskDirectives', 'slRiskDirectives', 'teamLessons', 'retroEvaluations', 'updatedAt'])
+        && isValidTeamDeskParams(data.teamDeskParams)
+        && isValidDeskDirectives(data.deskDirectives)
+        && (!('slRiskDirectives' in data) || isValidSlRiskDirectives(data.slRiskDirectives))
+        && data.teamLessons is list && data.teamLessons.size() <= 24
+        && (data.teamLessons.size() == 0 || (data.teamLessons[0] is map && 'id' in data.teamLessons[0] && data.teamLessons[0].id is string && data.teamLessons[0].id.size() <= 64))
+        && data.retroEvaluations is list && data.retroEvaluations.size() <= 10
+        && (data.retroEvaluations.size() == 0 || (data.retroEvaluations[0] is map && 'id' in data.retroEvaluations[0] && data.retroEvaluations[0].id is string && data.retroEvaluations[0].id.size() <= 64))
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    // Default deny catch-all (Global Safety Net)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Master Gate: User private collection
+    match /users/{userId} {
+      allow get, list: if isOwner(userId) && isValidId(userId);
+
+      match /trades/{tradeId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(tradeId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(tradeId)
+          && isValidTrade(incoming(), userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(tradeId)
+          && isValidTrade(incoming(), userId)
+          && incoming().userId == existing().userId;
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(tradeId);
+      }
+
+      match /capital_entries/{entryId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(entryId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(entryId)
+          && isValidCapitalEntry(incoming(), userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(entryId)
+          && isValidCapitalEntry(incoming(), userId)
+          && incoming().userId == existing().userId;
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(entryId);
+      }
+
+      match /settings/preferences {
+        allow get: if isOwner(userId) && isValidId(userId);
+        allow create: if isVerifiedOwner(userId) && isValidId(userId) && isValidPreferences(incoming(), userId);
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidPreferences(incoming(), userId)
+          && incoming().diff(existing()).changedKeys().hasOnly([
+            'userId',
+            'modalIdr',
+            'riskPercent',
+            'killSwitchActive',
+            'targetCapitalIdr',
+            'startingCapitalIdr',
+            'lotPerMillionIdr',
+            'maxRiskPercentPerTrade',
+            'enforceRiskCap',
+            'aPlusBoostEnabled',
+            'maxAPlusMultiplier',
+            'manualLotOverride',
+            'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(userId);
+      }
+
+      match /settings/ai_auditor {
+        allow get: if isOwner(userId) && isValidId(userId);
+        allow create: if isVerifiedOwner(userId) && isValidId(userId) && isValidAiAuditor(incoming(), userId);
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidAiAuditor(incoming(), userId)
+          && incoming().diff(existing()).changedKeys().hasOnly([
+            'userId',
+            'aiModel',
+            'currentParams',
+            'previousParams',
+            'sessionOrderModes',
+            'sessionAdxOperators',
+            'sessionBiasMandates',
+            'auditorLessons',
+            'reasoning',
+            'lastAuditAt',
+            'lastAuditedClosedCount',
+            'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(userId);
+      }
+
+      match /settings/ai_auditor_learning {
+        allow get: if isOwner(userId) && isValidId(userId);
+        allow create: if isVerifiedOwner(userId) && isValidId(userId) && isValidAiAuditorLearning(incoming(), userId);
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidAiAuditorLearning(incoming(), userId)
+          && incoming().diff(existing()).changedKeys().hasOnly([
+            'userId',
+            'teamDeskParams',
+            'deskDirectives',
+            'slRiskDirectives',
+            'teamLessons',
+            'retroEvaluations',
+            'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(userId);
+      }
+    }
+  }
+}

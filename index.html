@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <style>
+      html, body, #root {
+        width: 100%;
+        min-height: 100%;
+        margin: 0;
+        padding: 0;
+        background-color: #1d2430 !important;
+        color: #f1f5f9;
+      }
+    </style>
+    <script>
+      // Follow environment constraints: HMR Disabled, ignore WebSocket errors
+      (function () {
+        function isIgnorableWsError(msg, src) {
+          const text = String(msg || '');
+          const file = String(src || '');
+          return (
+            text.includes('WebSocket') ||
+            text.includes('createWebSocketModuleRunnerTransport') ||
+            file.includes('@vite/client')
+          );
+        }
+
+        function renderBootErrorOverlay(title, detail) {
+          if (window.__XAUUSD_APP_MOUNTED__) return;
+          const root = document.getElementById('root');
+          if (!root) return;
+          root.innerHTML = '';
+          const wrap = document.createElement('div');
+          wrap.style.cssText = 'min-height:100vh;width:100%;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;background:#1d2430;color:#f1f5f9;font-family:monospace;';
+          const card = document.createElement('div');
+          card.style.cssText = 'max-width:520px;width:100%;background:#11161f;border:1px solid #ef4444;padding:20px;';
+          const h = document.createElement('div');
+          h.style.cssText = 'color:#f87171;font-weight:bold;font-size:15px;margin-bottom:10px;';
+          h.textContent = title;
+          const p = document.createElement('p');
+          p.style.cssText = 'font-size:12px;color:#cbd5e1;word-break:break-word;margin:0 0 14px 0;';
+          p.textContent = detail;
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.style.cssText = 'padding:8px 14px;background:#f59e0b;color:#0f172a;border:0;font-weight:bold;font-size:12px;cursor:pointer;font-family:monospace;';
+          btn.textContent = 'Muat Ulang Halaman';
+          btn.onclick = function () { window.location.reload(); };
+          card.appendChild(h);
+          card.appendChild(p);
+          card.appendChild(btn);
+          wrap.appendChild(card);
+          root.appendChild(wrap);
+        }
+
+        window.addEventListener('error', function(e) {
+          if (isIgnorableWsError(e.message, e.filename)) {
+            e.stopImmediatePropagation();
+            e.preventDefault();
+            return;
+          }
+          if (!window.__XAUUSD_APP_MOUNTED__) {
+            renderBootErrorOverlay('BOOT SCRIPT ERROR', String(e.message || 'Gagal memuat modul aplikasi.'));
+          }
+        }, true);
+
+        window.addEventListener('unhandledrejection', function(e) {
+          const str = String(e.reason?.message || e.reason || '');
+          if (isIgnorableWsError(str, '')) {
+            e.stopImmediatePropagation();
+            e.preventDefault();
+            return;
+          }
+          if (!window.__XAUUSD_APP_MOUNTED__) {
+            renderBootErrorOverlay('BOOT MODULE ERROR', str || 'Gagal inisialisasi modul aplikasi.');
+          }
+        }, true);
+      })();
+    </script>
+    <title>XAUUSD Institutional 2D Pixel Office</title>
+    <meta name="description" content="Retro 2D/3D Wall Street Virtual Office for XAUUSD institutional 7-desk AI trading workflow, live TradingView CCTV panel, and LocalStorage journal." />
+    <meta property="og:title" content="XAUUSD Institutional 2D Pixel Office" />
+    <meta property="og:description" content="Retro 2D/3D Wall Street Virtual Office for XAUUSD institutional 7-desk AI trading workflow, live TradingView CCTV panel, and LocalStorage journal." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Press+Start+2P&family=VT323&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+    <noscript>
+      <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Press+Start+2P&family=VT323&display=swap" rel="stylesheet">
+    </noscript>
+  </head>
+  <body style="background-color:#1d2430;color:#f1f5f9;margin:0;padding:0;" class="bg-[#1d2430] text-[#f1f5f9] antialiased selection:bg-[#38bdf8] selection:text-slate-950">
+    <div id="root" style="min-height:100vh;width:100%;background-color:#1d2430;">
+      <div style="min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:'Plus Jakarta Sans',sans-serif;color:#e2e8f0;font-size:14px;background-color:#1d2430;">
+        Memuat XAUUSD Wall Street Trading Floor...
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+

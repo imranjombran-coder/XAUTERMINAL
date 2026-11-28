@@ -1,0 +1,328 @@
+{
+  "entities": {
+    "TradeRecord": {
+      "title": "TradeRecord",
+      "description": "Institutional trading journal position or pending order",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique trade identifier",
+          "maxLength": 64
+        },
+        "userId": {
+          "type": "string",
+          "description": "Owner user UID",
+          "maxLength": 128
+        },
+        "date": {
+          "type": "string",
+          "description": "Trade entry or placement date timestamp string",
+          "maxLength": 32
+        },
+        "direction": {
+          "type": "string",
+          "enum": ["BUY", "SELL"],
+          "description": "Trading direction"
+        },
+        "orderType": {
+          "type": "string",
+          "enum": ["BUY LIMIT", "SELL LIMIT", "BUY STOP", "SELL STOP", "EXNESS_HISTORY", "MARKET", "FLIP"],
+          "description": "Pending, executed, or broker-synced order type"
+        },
+        "entry": {
+          "type": "number",
+          "description": "Entry price in USD"
+        },
+        "closePrice": {
+          "type": "number",
+          "description": "Realized close price in USD for closed trades"
+        },
+        "sl": {
+          "type": "number",
+          "description": "Stop loss price in USD"
+        },
+        "tp": {
+          "type": "number",
+          "description": "Take profit price in USD"
+        },
+        "slDistanceUsd": {
+          "type": "number",
+          "description": "Stop loss distance in USD"
+        },
+        "tpDistanceUsd": {
+          "type": "number",
+          "description": "Take profit distance in USD"
+        },
+        "rrRatio": {
+          "type": "number",
+          "description": "Risk to reward ratio"
+        },
+        "lotSize": {
+          "type": "number",
+          "description": "Contract lot size"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "PENDING ORDER", "ACTIVE", "OPEN", "WIN", "LOSS", "BE"],
+          "description": "Current status of the trade position"
+        },
+        "pnlIdr": {
+          "type": "number",
+          "description": "Realized Profit or Loss in Indonesian Rupiah"
+        },
+        "pnlUsd": {
+          "type": "number",
+          "description": "Realized Profit or Loss in USD"
+        },
+        "notes": {
+          "type": "string",
+          "description": "Execution notes, session rationale, and triggers",
+          "maxLength": 500
+        },
+        "divisionRef": {
+          "type": "string",
+          "description": "Reference source division",
+          "maxLength": 64
+        },
+        "externalOrderId": {
+          "type": "string",
+          "description": "Exness order or position identifier",
+          "maxLength": 64
+        },
+        "positionId": {
+          "type": "string",
+          "description": "Exness open position identifier",
+          "maxLength": 64
+        },
+        "triggeredAt": {
+          "type": "string",
+          "description": "Execution trigger or close timestamp",
+          "maxLength": 64
+        }
+      },
+      "required": ["id", "userId", "date", "direction", "entry", "sl", "tp", "lotSize", "status"]
+    },
+    "CapitalEntry": {
+      "title": "CapitalEntry",
+      "description": "Capital ledger entry (Base Balance, Deposit, or Withdraw) in IDR",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique capital ledger entry identifier",
+          "maxLength": 64
+        },
+        "userId": {
+          "type": "string",
+          "description": "Owner user UID",
+          "maxLength": 128
+        },
+        "date": {
+          "type": "string",
+          "description": "Entry date timestamp string",
+          "maxLength": 32
+        },
+        "type": {
+          "type": "string",
+          "enum": ["BASE_BALANCE", "DEPOSIT", "WITHDRAW"],
+          "description": "Capital movement category"
+        },
+        "amountIdr": {
+          "type": "number",
+          "description": "Amount in Indonesian Rupiah"
+        },
+        "notes": {
+          "type": "string",
+          "description": "Optional memo for the ledger entry",
+          "maxLength": 300
+        }
+      },
+      "required": ["id", "userId", "date", "type", "amountIdr"]
+    },
+    "UserPreferences": {
+      "title": "UserPreferences",
+      "description": "Trader desk preferences and equity configuration",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "User UID",
+          "maxLength": 128
+        },
+        "modalIdr": {
+          "type": "number",
+          "description": "Desk deposit equity capital in Rupiah"
+        },
+        "riskPercent": {
+          "type": "number",
+          "description": "Risk percentage per trade"
+        },
+        "killSwitchActive": {
+          "type": "boolean",
+          "description": "Whether emergency halt protocol is active"
+        },
+        "targetCapitalIdr": {
+          "type": "number",
+          "description": "Compounding target capital in IDR (default 1,000,000,000)"
+        },
+        "startingCapitalIdr": {
+          "type": "number",
+          "description": "Compounding starting capital baseline in IDR"
+        },
+        "lotPerMillionIdr": {
+          "type": "number",
+          "description": "Adaptive lot size per Rp 1,000,000 equity (default 0.02)"
+        },
+        "maxRiskPercentPerTrade": {
+          "type": "number",
+          "description": "Editable max risk percentage per adaptive SL trade (1-50)"
+        },
+        "enforceRiskCap": {
+          "type": "boolean",
+          "description": "Whether to cap adaptive lot by maxRiskPercentPerTrade"
+        },
+        "aPlusBoostEnabled": {
+          "type": "boolean",
+          "description": "Allow AI Indicator to boost lot on A+ setups"
+        },
+        "maxAPlusMultiplier": {
+          "type": "number",
+          "description": "Maximum AI Setup A+ lot multiplier (1.0 to 2.0)"
+        },
+        "manualLotOverride": {
+          "type": "number",
+          "description": "Optional manual lot override (0 for automatic adaptive compounding)"
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "Last updated timestamp",
+          "maxLength": 64
+        }
+      },
+      "required": ["userId", "modalIdr", "riskPercent"]
+    },
+    "AiAuditorConfig": {
+      "title": "AiAuditorConfig",
+      "description": "Meja 7 AI Auditor session-based OCO parameter sets (Asia, London, NewYork), session order modes, ADX operators, bias mandates, audit lessons, and selected Gemini model",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner user UID",
+          "maxLength": 128
+        },
+        "aiModel": {
+          "type": "string",
+          "enum": ["gemini-4-hydrogen", "gemini-3.1-flash-lite"],
+          "description": "Selected Gemini model identifier for session auditing",
+          "maxLength": 64
+        },
+        "currentParams": {
+          "type": "object",
+          "description": "Active Asia, London, and NewYork 14-parameter 6-TF Top-Down OCO tuning maps (unbounded ADX H4/H1/M30/M15/M5/M1 0-100, DI_Diff 0.5-8.0, minScore 40-100, ATR Mult 0.8-2.0)"
+        },
+        "previousParams": {
+          "type": "object",
+          "description": "Previous Asia, London, and NewYork 14-parameter 6-TF Top-Down OCO tuning maps for audit comparison"
+        },
+        "sessionOrderModes": {
+          "type": "object",
+          "description": "Active STOP or LIMIT order priority per session (Asia, London, NewYork)"
+        },
+        "sessionAdxOperators": {
+          "type": "object",
+          "description": "Active ADX comparison operator (GTE or LTE) per session (Asia, London, NewYork)"
+        },
+        "sessionBiasMandates": {
+          "type": "object",
+          "description": "Active directional bias mandate (AUTO_6TF, BULLISH_ONLY, BEARISH_ONLY, HOLD) per session"
+        },
+        "auditorLessons": {
+          "type": "array",
+          "description": "Historical Meja 7 audit cycle lessons (max 20 records)"
+        },
+        "reasoning": {
+          "type": "string",
+          "description": "Short rationale returned by Gemini AI Auditor",
+          "maxLength": 500
+        },
+        "lastAuditAt": {
+          "type": "string",
+          "description": "ISO timestamp of last completed AI audit",
+          "maxLength": 64
+        },
+        "lastAuditedClosedCount": {
+          "type": "number",
+          "description": "Total closed trade count at last automatic/manual audit"
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO timestamp of last state update",
+          "maxLength": 64
+        }
+      },
+      "required": ["userId", "aiModel", "currentParams", "previousParams", "reasoning", "lastAuditedClosedCount", "updatedAt"]
+    },
+    "AiAuditorLearning": {
+      "title": "AiAuditorLearning",
+      "description": "Meja 7 AI Auditor long-term team learning memory, per-desk active parameters (Meja 1-6, 16-field Meja 2/3 SL/BE/Trail), per-desk directives, SL risk directives, and directive retro-evaluations",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner user UID",
+          "maxLength": 128
+        },
+        "teamDeskParams": {
+          "type": "object",
+          "description": "Active hard-clamped parameters for Meja 1 through Meja 6 including 16-field Meja 2/3 (beTriggerAtrMult, trailLockFactor) and Meja 1-6 operational parameters"
+        },
+        "deskDirectives": {
+          "type": "object",
+          "description": "Latest concise Indonesian directives issued by Meja 7 to Meja 1 through Meja 6"
+        },
+        "slRiskDirectives": {
+          "type": "object",
+          "description": "Explicit SL-, Smart BE, and Trailing SL+ directives for Meja 2 BUY and Meja 3 SELL"
+        },
+        "teamLessons": {
+          "type": "array",
+          "description": "Long-term team playbook lessons (max 24 records)"
+        },
+        "retroEvaluations": {
+          "type": "array",
+          "description": "Closed-loop before-vs-after directive effectiveness evaluations (max 10 records)"
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO timestamp of last learning bundle update",
+          "maxLength": 64
+        }
+      },
+      "required": ["userId", "teamDeskParams", "deskDirectives", "teamLessons", "retroEvaluations", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/trades/{tradeId}": {
+      "schema": "TradeRecord",
+      "description": "Stores user private trading records and journal entries"
+    },
+    "/users/{userId}/capital_entries/{entryId}": {
+      "schema": "CapitalEntry",
+      "description": "Stores user private Capital Journal (Base Balance, Deposit, Withdraw) ledger entries"
+    },
+    "/users/{userId}/settings/preferences": {
+      "schema": "UserPreferences",
+      "description": "Stores user desk settings, equity, and risk configuration"
+    },
+    "/users/{userId}/settings/ai_auditor": {
+      "schema": "AiAuditorConfig",
+      "description": "Stores Meja 7 AI Auditor session-based parameters (Asia, London, NewYork) and selected model"
+    },
+    "/users/{userId}/settings/ai_auditor_learning": {
+      "schema": "AiAuditorLearning",
+      "description": "Stores Meja 7 AI Auditor all-team (Meja 1-6) active parameters, directives, long-term lessons playbook, and directive retro-evaluations"
+    }
+  }
+}

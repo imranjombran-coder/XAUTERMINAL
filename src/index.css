@@ -1,0 +1,729 @@
+@import "tailwindcss";
+
+/* Institutional Terminal High-Contrast Color Palette (WCAG AA/AAA on Dark Surfaces) */
+@theme {
+  /* High-contrast neutral foreground scale for dark terminal surfaces (#050507 - #14100d) */
+  --color-gray-100: #f8fafc;
+  --color-gray-200: #f1f5f9;
+  --color-gray-300: #e2e8f0;
+  --color-gray-400: #cbd5e1;
+  --color-gray-500: #b2c0d2;
+  --color-gray-600: #9aaac0;
+
+  --color-slate-100: #f8fafc;
+  --color-slate-200: #f1f5f9;
+  --color-slate-300: #e2e8f0;
+  --color-slate-400: #cbd5e1;
+  --color-slate-500: #aab8cb;
+  --color-slate-600: #94a3b8;
+
+  /* Crisp luminous institutional accents for dark-mode telemetry */
+  --color-sky-300: #93e2ff;
+  --color-sky-400: #5cc8ff;
+  --color-cyan-200: #bdf4ff;
+  --color-cyan-300: #7ceeff;
+  --color-cyan-400: #38e2f8;
+  --color-emerald-300: #86efac;
+  --color-emerald-400: #4ade80;
+  --color-amber-200: #fef08a;
+  --color-amber-300: #fde047;
+  --color-amber-400: #facc15;
+  --color-rose-200: #fecdd3;
+  --color-rose-300: #fda4af;
+  --color-rose-400: #fb7185;
+  --color-purple-300: #e9d5ff;
+  --color-purple-400: #d8b4fe;
+  --color-teal-300: #7af0dc;
+  --color-teal-400: #2dd4bf;
+}
+
+@layer base {
+  :root {
+    --font-mono: 'JetBrains Mono', monospace;
+    --font-sans: 'Plus Jakarta Sans', sans-serif;
+    --font-pixel: 'Press Start 2P', monospace;
+    --font-vt: 'VT323', monospace;
+
+    /* Modern NYSE Cool Grey Institutional Terminal Tokens */
+    --nyse-shell-bg: #1d2430;
+    --nyse-chrome-bg: #252e3c;
+    --nyse-screen-bg: #11161f;
+    --nyse-screen-elevated: #18202c;
+    --nyse-border: #394659;
+    --terminal-bg: #1d2430;
+    --terminal-surface: #11161f;
+    --terminal-elevated: #18202c;
+    --terminal-border: #394659;
+    --terminal-text-primary: #f1f5f9;
+    --terminal-text-secondary: #cbd5e1;
+    --terminal-text-muted: #94a3b8;
+    --terminal-text-subtle: #7e8fa6;
+    --terminal-accent-amber: #f59e0b;
+    --terminal-accent-cyan: #38bdf8;
+    --terminal-accent-emerald: #10b981;
+    --terminal-accent-rose: #ef4444;
+  }
+
+  html,
+  body,
+  #root {
+    width: 100%;
+    min-height: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans);
+    background-color: var(--terminal-bg);
+    color: var(--terminal-text-primary);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  input::placeholder,
+  textarea::placeholder {
+    color: var(--terminal-text-subtle);
+    opacity: 0.85;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--terminal-accent-cyan);
+    outline-offset: 2px;
+  }
+
+  .font-pixel {
+    font-family: var(--font-pixel);
+    letter-spacing: 0.02em;
+  }
+
+  .font-vt {
+    font-family: var(--font-vt);
+    letter-spacing: 0.03em;
+  }
+
+  .font-mono, [data-mono="true"] {
+    font-family: var(--font-mono);
+    font-feature-settings: "tnum" 1, "zero" 1;
+  }
+}
+
+/* Pixel Art Wooden Plank Floor */
+.bg-pixel-wood {
+  background-color: #362012;
+  background-image:
+    repeating-linear-gradient(
+      0deg,
+      rgba(17, 8, 3, 0.62) 0px,
+      rgba(17, 8, 3, 0.62) 2px,
+      rgba(130, 82, 45, 0.14) 2px,
+      rgba(130, 82, 45, 0.14) 4px,
+      transparent 4px,
+      transparent 28px
+    ),
+    repeating-linear-gradient(
+      90deg,
+      transparent 0px,
+      transparent 70px,
+      rgba(18, 9, 4, 0.48) 70px,
+      rgba(18, 9, 4, 0.48) 72px
+    ),
+    repeating-linear-gradient(
+      0deg,
+      #422716 0px,
+      #422716 28px,
+      #341e11 28px,
+      #341e11 56px
+    );
+}
+
+/* Central Executive Crimson Pixel Rug */
+.bg-pixel-rug {
+  background-color: #7f1d1d;
+  background-image:
+    repeating-linear-gradient(
+      45deg,
+      rgba(251, 191, 36, 0.08) 0px,
+      rgba(251, 191, 36, 0.08) 4px,
+      transparent 4px,
+      transparent 12px
+    ),
+    repeating-linear-gradient(
+      -45deg,
+      rgba(0, 0, 0, 0.16) 0px,
+      rgba(0, 0, 0, 0.16) 4px,
+      transparent 4px,
+      transparent 12px
+    );
+  box-shadow:
+    inset 0 0 0 3px #b45309,
+    inset 0 0 0 6px #7f1d1d,
+    inset 0 0 0 8px rgba(251, 191, 36, 0.5),
+    0 6px 0 rgba(14, 7, 3, 0.55);
+}
+
+/* 2D Top-Down Floor Plan: Speckled Beige/Taupe Work Area Carpet */
+.bg-floorplan-carpet {
+  background-color: #bfb09a;
+  background-image:
+    radial-gradient(rgba(74, 58, 39, 0.24) 1px, transparent 1px),
+    radial-gradient(rgba(255, 250, 240, 0.3) 1px, transparent 1px),
+    radial-gradient(rgba(110, 92, 68, 0.2) 1.5px, transparent 1.5px);
+  background-size: 9px 9px, 13px 13px, 17px 17px;
+  background-position: 0 0, 4px 5px, 7px 2px;
+}
+
+/* 2D Top-Down Floor Plan: Cream Ceramic Tiles (Lounge & Hallway) */
+.bg-floorplan-ceramic {
+  background-color: #e4dccb;
+  background-image:
+    linear-gradient(to right, rgba(168, 157, 137, 0.55) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(168, 157, 137, 0.55) 1px, transparent 1px);
+  background-size: 36px 36px;
+}
+
+/* 2D Top-Down Floor Plan: White Square Toilet Floor Tiles */
+.bg-floorplan-bath-tile {
+  background-color: #f8fafc;
+  background-image:
+    linear-gradient(to right, rgba(148, 163, 184, 0.55) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.55) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+/* 2D Top-Down Floor Plan: Marble Vanity Countertop */
+.bg-floorplan-marble {
+  background-color: #cbd5cf;
+  background-image:
+    linear-gradient(125deg, rgba(100, 116, 139, 0.18) 25%, transparent 25%),
+    linear-gradient(235deg, rgba(255, 255, 255, 0.35) 25%, transparent 25%);
+  background-size: 16px 16px;
+}
+
+/* Pixel Art Office Wall Tile Pattern */
+.bg-pixel-wall {
+  background-color: #212536;
+  background-image:
+    repeating-linear-gradient(
+      90deg,
+      rgba(255, 255, 255, 0.025) 0px,
+      rgba(255, 255, 255, 0.025) 16px,
+      rgba(0, 0, 0, 0.14) 16px,
+      rgba(0, 0, 0, 0.14) 32px
+    ),
+    repeating-linear-gradient(
+      0deg,
+      rgba(0, 0, 0, 0.12) 0px,
+      rgba(0, 0, 0, 0.12) 2px,
+      transparent 2px,
+      transparent 18px
+    );
+}
+
+/* Retro RPG / OS Beveled Window & Buttons */
+.pixel-frame {
+  box-shadow:
+    inset 2px 2px 0px rgba(255, 255, 255, 0.12),
+    inset -2px -2px 0px rgba(0, 0, 0, 0.65),
+    4px 4px 0px rgba(0, 0, 0, 0.55);
+}
+
+.pixel-btn {
+  box-shadow:
+    inset 2px 2px 0px rgba(255, 255, 255, 0.28),
+    inset -2px -2px 0px rgba(0, 0, 0, 0.45),
+    0px 4px 0px rgba(0, 0, 0, 0.75);
+  transition: transform 80ms ease, box-shadow 80ms ease, background-color 150ms ease;
+}
+
+.pixel-btn:active:not(:disabled) {
+  transform: translateY(3px);
+  box-shadow:
+    inset 2px 2px 0px rgba(255, 255, 255, 0.2),
+    0px 1px 0px rgba(0, 0, 0, 0.75);
+}
+
+/* Animated Pixel Data Relay Line */
+@keyframes pixelDashFlow {
+  from {
+    stroke-dashoffset: 36;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.animate-pixel-dash {
+  animation: pixelDashFlow 0.7s linear infinite;
+}
+
+/* 1. IDLE: Gentle Breathing Bobbing Animation */
+@keyframes pixelAgentIdleBob {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-3px);
+  }
+}
+
+.animate-agent-idle {
+  animation: pixelAgentIdleBob 2.2s ease-in-out infinite;
+  will-change: transform;
+}
+
+/* Cute Floating Idle Emoji (☕, 💤, 💭) */
+@keyframes pixelIdleFloat {
+  0%, 100% {
+    transform: translateY(0px) scale(0.95);
+    opacity: 0.88;
+  }
+  50% {
+    transform: translateY(-5px) scale(1.08);
+    opacity: 1;
+  }
+}
+
+.animate-idle-float {
+  animation: pixelIdleFloat 2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+/* 2. PACING: Mondar-mandir kecil di depan meja + langkah kaki */
+@keyframes pixelAgentPace {
+  0% {
+    transform: translateX(-14px) translateY(0px);
+  }
+  12.5% {
+    transform: translateX(-7px) translateY(-2px);
+  }
+  25% {
+    transform: translateX(0px) translateY(0px);
+  }
+  37.5% {
+    transform: translateX(7px) translateY(-2px);
+  }
+  50% {
+    transform: translateX(14px) translateY(0px);
+  }
+  62.5% {
+    transform: translateX(7px) translateY(-2px);
+  }
+  75% {
+    transform: translateX(0px) translateY(0px);
+  }
+  87.5% {
+    transform: translateX(-7px) translateY(-2px);
+  }
+  100% {
+    transform: translateX(-14px) translateY(0px);
+  }
+}
+
+.animate-agent-pace {
+  animation: pixelAgentPace 3.2s linear infinite;
+  will-change: transform;
+}
+
+/* Ground Footstep Shadow following Pacing */
+@keyframes pixelPaceShadow {
+  0%, 100% {
+    transform: translateX(-14px) scaleX(1);
+    opacity: 0.45;
+  }
+  25%, 75% {
+    transform: translateX(0px) scaleX(0.85);
+    opacity: 0.35;
+  }
+  50% {
+    transform: translateX(14px) scaleX(1);
+    opacity: 0.45;
+  }
+}
+
+.animate-pace-shadow {
+  animation: pixelPaceShadow 3.2s linear infinite;
+  will-change: transform, opacity;
+}
+
+/* 3. FAST TYPING: Vibrasi badan & tangan mengetik cepat saat Engine ON */
+@keyframes pixelAgentWork {
+  0%, 100% {
+    transform: translateY(0px) translateX(0px);
+  }
+  25% {
+    transform: translateY(-2px) translateX(-1px);
+  }
+  50% {
+    transform: translateY(0px) translateX(1px);
+  }
+  75% {
+    transform: translateY(-1.5px) translateX(0px);
+  }
+}
+
+.animate-agent-work {
+  animation: pixelAgentWork 0.22s steps(2, end) infinite;
+  will-change: transform;
+}
+
+@keyframes pixelArmTapLeft {
+  0%, 100% { transform: translateY(0px); }
+  50% { transform: translateY(-1.5px); }
+}
+
+@keyframes pixelArmTapRight {
+  0%, 100% { transform: translateY(-1.5px); }
+  50% { transform: translateY(0px); }
+}
+
+.animate-arm-left {
+  animation: pixelArmTapLeft 0.18s steps(2, end) infinite;
+}
+
+.animate-arm-right {
+  animation: pixelArmTapRight 0.18s steps(2, end) infinite;
+}
+
+/* 4. FLIP JUMP (Meja 4): Melompat kecil dengan penuh energi */
+@keyframes pixelFlipJump {
+  0%, 100% {
+    transform: translateY(0px) scaleY(1);
+  }
+  20% {
+    transform: translateY(2px) scaleY(0.92);
+  }
+  50% {
+    transform: translateY(-11px) scaleY(1.06);
+  }
+  80% {
+    transform: translateY(0px) scaleY(0.96);
+  }
+}
+
+.animate-agent-flip-jump {
+  animation: pixelFlipJump 0.6s ease-in-out infinite;
+  will-change: transform;
+}
+
+/* Panic Shake for Cooldown */
+@keyframes pixelPanicShake {
+  0%, 100% { transform: translateX(0px); }
+  20% { transform: translateX(-4px) rotate(-1deg); }
+  40% { transform: translateX(4px) rotate(1deg); }
+  60% { transform: translateX(-3px); }
+  80% { transform: translateX(3px); }
+}
+
+.animate-panic-shake {
+  animation: pixelPanicShake 0.4s steps(2, end) infinite;
+}
+
+/* Red Flash Pulse */
+@keyframes redAlertFlash {
+  0% { opacity: 0.45; }
+  50% { opacity: 0.12; }
+  100% { opacity: 0.45; }
+}
+
+.animate-red-flash {
+  animation: redAlertFlash 0.65s ease-in-out 4;
+}
+
+/* Wall-Mounted Trend Ticker: Bullish Blue Pulse (ADX > 25 & DI+ > DI-) */
+@keyframes tickerPulseBlue {
+  0%, 100% {
+    box-shadow: 0 0 6px rgba(59, 130, 246, 0.55), inset 0 0 8px rgba(37, 99, 235, 0.35);
+    border-color: #3b82f6;
+    background-color: #091a3a;
+  }
+  50% {
+    box-shadow: 0 0 18px rgba(96, 165, 250, 0.95), inset 0 0 14px rgba(59, 130, 246, 0.65);
+    border-color: #93c5fd;
+    background-color: #102a5c;
+  }
+}
+
+.animate-ticker-pulse-blue {
+  animation: tickerPulseBlue 1.4s ease-in-out infinite;
+}
+
+/* Wall-Mounted Trend Ticker: Bearish Red Pulse (ADX > 25 & DI- > DI+) */
+@keyframes tickerPulseRed {
+  0%, 100% {
+    box-shadow: 0 0 6px rgba(239, 68, 68, 0.55), inset 0 0 8px rgba(220, 38, 38, 0.35);
+    border-color: #ef4444;
+    background-color: #360b12;
+  }
+  50% {
+    box-shadow: 0 0 18px rgba(248, 113, 113, 0.95), inset 0 0 14px rgba(239, 68, 68, 0.65);
+    border-color: #fca5a5;
+    background-color: #5c101b;
+  }
+}
+
+.animate-ticker-pulse-red {
+  animation: tickerPulseRed 1.4s ease-in-out infinite;
+}
+
+/* Desk Status LED: Fast Pulse with Glowing Shadow Effect when actively executing order */
+@keyframes deskLedFastPulse {
+  0%, 100% {
+    transform: scale(1);
+    background-color: #22d3ee;
+    box-shadow:
+      0 0 6px 2px rgba(34, 211, 238, 0.9),
+      0 0 14px 4px rgba(6, 182, 212, 0.75);
+  }
+  50% {
+    transform: scale(1.35);
+    background-color: #fef08a;
+    box-shadow:
+      0 0 10px 4px rgba(250, 204, 21, 0.95),
+      0 0 22px 7px rgba(34, 211, 238, 0.9);
+  }
+}
+
+.animate-desk-led-pulse {
+  animation: deskLedFastPulse 0.42s ease-in-out infinite;
+  will-change: transform, box-shadow;
+}
+
+/* Gamification REWARD: Falling Beer Toast Animation */
+@keyframes beerFall {
+  0% {
+    transform: translateY(-40px) rotate(-12deg) scale(0.9);
+    opacity: 0;
+  }
+  12% {
+    opacity: 1;
+  }
+  85% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateY(520px) rotate(18deg) scale(1.06);
+    opacity: 0;
+  }
+}
+
+.animate-beer-fall {
+  animation: beerFall 2.6s linear infinite;
+  will-change: transform, opacity;
+}
+
+/* Gamification REWARD: Excited Agent Jump */
+@keyframes jump {
+  0%, 100% {
+    transform: translateY(0px) scale(1, 1);
+  }
+  18% {
+    transform: translateY(3px) scale(1.08, 0.9);
+  }
+  45% {
+    transform: translateY(-16px) scale(0.95, 1.07);
+  }
+  72% {
+    transform: translateY(-3px) scale(1.02, 0.98);
+  }
+}
+
+.animate-agent-jump {
+  animation: jump 0.62s ease-in-out infinite;
+  will-change: transform;
+}
+
+/* Ruang Rapat 30s Brainstorming: Subtle Tactical Conference Illumination */
+@keyframes meetingRoomGlow {
+  0%, 100% {
+    box-shadow: inset 0 0 18px rgba(56, 189, 248, 0.32), 0 0 14px rgba(251, 191, 36, 0.25);
+    border-color: rgba(251, 191, 36, 0.85);
+  }
+  50% {
+    box-shadow: inset 0 0 28px rgba(251, 191, 36, 0.42), 0 0 22px rgba(56, 189, 248, 0.45);
+    border-color: rgba(56, 189, 248, 0.95);
+  }
+}
+
+.animate-meeting-glow {
+  animation: meetingRoomGlow 2.2s ease-in-out infinite;
+  will-change: box-shadow, border-color;
+}
+
+@keyframes meetingSpeakerRing {
+  0%, 100% {
+    transform: translate(-50%, -50%) scale(0.92);
+    opacity: 0.72;
+  }
+  50% {
+    transform: translate(-50%, -50%) scale(1.16);
+    opacity: 1;
+  }
+}
+
+.animate-meeting-speaker-ring {
+  animation: meetingSpeakerRing 1.15s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@keyframes meetingScanline {
+  0% {
+    transform: translateY(-100%);
+    opacity: 0;
+  }
+  15% {
+    opacity: 0.65;
+  }
+  85% {
+    opacity: 0.65;
+  }
+  100% {
+    transform: translateY(420%);
+    opacity: 0;
+  }
+}
+
+.animate-meeting-scanline {
+  animation: meetingScanline 2.8s linear infinite;
+  will-change: transform, opacity;
+}
+
+@keyframes meetingRadarSpin {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+.animate-meeting-radar-spin {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: meetingRadarSpin 9s linear infinite;
+}
+
+@keyframes meetingTrailFlow {
+  0% {
+    stroke-dashoffset: 18;
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+.animate-meeting-trail {
+  animation: meetingTrailFlow 1.25s linear infinite;
+}
+
+/* CCTV Monitor Panel: Pulsing Cyan Ring on audioEvents.radarBreakout */
+@keyframes cctvCyanRingPulse {
+  0%, 100% {
+    border-color: #38e2f8;
+    box-shadow:
+      0 0 0 2px rgba(56, 226, 248, 0.92),
+      0 0 14px 2px rgba(34, 211, 238, 0.45),
+      inset 0 0 10px rgba(34, 211, 238, 0.18),
+      0 12px 36px rgba(0, 0, 0, 0.72);
+  }
+  50% {
+    border-color: #bdf4ff;
+    box-shadow:
+      0 0 0 4px rgba(56, 226, 248, 0.55),
+      0 0 28px 6px rgba(34, 211, 238, 0.85),
+      inset 0 0 18px rgba(56, 226, 248, 0.34),
+      0 12px 36px rgba(0, 0, 0, 0.72);
+  }
+}
+
+.animate-cctv-radar-pulse {
+  animation: cctvCyanRingPulse 1.1s ease-in-out infinite;
+  will-change: box-shadow, border-color;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-pixel-dash,
+  .animate-agent-idle,
+  .animate-idle-float,
+  .animate-agent-pace,
+  .animate-pace-shadow,
+  .animate-agent-work,
+  .animate-arm-left,
+  .animate-arm-right,
+  .animate-agent-flip-jump,
+  .animate-panic-shake,
+  .animate-red-flash,
+  .animate-ticker-pulse-blue,
+  .animate-ticker-pulse-red,
+  .animate-desk-led-pulse,
+  .animate-beer-fall,
+  .animate-agent-jump,
+  .animate-meeting-glow,
+  .animate-meeting-speaker-ring,
+  .animate-meeting-scanline,
+  .animate-meeting-radar-spin,
+  .animate-meeting-trail,
+  .animate-cctv-radar-pulse {
+    animation: none !important;
+  }
+
+  .animate-cctv-radar-pulse {
+    border-color: #38e2f8;
+    box-shadow: 0 0 0 2px rgba(56, 226, 248, 0.9), 0 12px 36px rgba(0, 0, 0, 0.72);
+  }
+
+  .terminal-hamburger-bar,
+  .terminal-drawer-backdrop,
+  .terminal-drawer-panel,
+  .terminal-drawer-item {
+    transition-duration: 0.01ms !important;
+    transition-delay: 0ms !important;
+  }
+}
+
+/* Compositor-only Animated Hamburger Menu (☰ <-> ✕) & Right Slide-In Drawer */
+.terminal-hamburger-bar {
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease;
+  will-change: transform, opacity;
+}
+
+.terminal-drawer-backdrop {
+  transition: opacity 220ms ease-out;
+  will-change: opacity;
+}
+
+.terminal-drawer-panel {
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease-out;
+  will-change: transform, opacity;
+}
+
+.terminal-drawer-item {
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease-out, background-color 150ms ease, border-color 150ms ease;
+  will-change: transform, opacity;
+}
+
+.terminal-drawer-item:hover {
+  transform: translateX(3px);
+}
+
+/* Custom high-contrast Modern NYSE Cool Grey scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #141a24;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #475569;
+  border-radius: 2px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+.ai-drawer-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: #475569 #141a24;
+  scroll-behavior: smooth;
+}

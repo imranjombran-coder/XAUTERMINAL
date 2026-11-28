@@ -1,0 +1,6 @@
+{
+  "name": "XAUUSD Institutional Terminal",
+  "description": "Institutional-grade Bloomberg-style terminal for XAUUSD day trading featuring 5-division AI workflow, TradingView integration, risk management, and execution journaling.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
