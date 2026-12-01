@@ -270,11 +270,27 @@ function loadInitialState(): PersistedDualGuardState {
 let guardState: PersistedDualGuardState = loadInitialState();
 
 function persistGuardState(): void {
+  const tmpPath = `${STATE_FILE_PATH}.tmp.${process.pid}.${Date.now()}`;
   try {
-    fs.writeFileSync(STATE_FILE_PATH, JSON.stringify(guardState, null, 2), 'utf8');
+    fs.writeFileSync(tmpPath, JSON.stringify(guardState, null, 2), 'utf8');
+    fs.renameSync(tmpPath, STATE_FILE_PATH);
   } catch {
-    // Non-fatal persistence failure
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup failure
+    }
+    try {
+      fs.writeFileSync(STATE_FILE_PATH, JSON.stringify(guardState, null, 2), 'utf8');
+    } catch {
+      // Non-fatal persistence failure
+    }
   }
+}
+
+export function flushSessionTargetGuardNow(): void {
+  guardState.updatedAt = new Date().toISOString();
+  persistGuardState();
 }
 
 function toTeamSnapshot(team: PersistedTeamGuardState): SessionTargetTeamSnapshot {

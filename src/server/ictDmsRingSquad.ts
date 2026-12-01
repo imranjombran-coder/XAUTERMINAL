@@ -10,10 +10,12 @@ import type {
   DeskCautionMode,
   DmsBias,
   GlobalSessionClockSnapshot,
+  HtfContextGuardSnapshot,
   IctDmsRingSquadSnapshot,
   LiquiditySweepSnapshot,
   MarketStructureSnapshot,
   Meja6NewsIntelSnapshot,
+  MomentumPhase,
   PullbackReversalSnapshot,
   RingSquadA6MetricReport,
   RingSquadActiveTrade,
@@ -141,7 +143,22 @@ export interface RingSquadEvalContext {
   buyCautionMode?: DeskCautionMode;
   sellCautionMode?: DeskCautionMode;
   isWeekendWita?: boolean;
+  meja7FailClosed?: boolean;
+  meja7FailClosedReason?: string;
+  htfContext?: HtfContextGuardSnapshot | null;
   allBrokerPositions?: RingBrokerPosition[];
+  pendingOcoOrders?: Array<{
+    id?: string;
+    orderType?: string;
+    type?: string;
+    direction?: string;
+    comment?: string;
+  }>;
+  crossTeamNettingEvaluator?: (candidateDirection: 'BUY' | 'SELL') => {
+    blocked: boolean;
+    opposingTeam: string;
+    reason: string;
+  };
   recentClosedDeals?: RingBrokerClosedDeal[];
   allowLiveExecution?: boolean;
   placeLiveMarketOrder?: (params: {
@@ -238,6 +255,11 @@ interface PersistedRingSquadState {
   recentAudits: RingSquadAuditRecord[];
   recentLogs: RingSquadLogEntry[];
   lastExecutionError: string;
+  lastStableRrRatio: number | null;
+  lastStableAvgRange20Usd: number | null;
+  rrCandidateRatio: number | null;
+  rrCandidateCandleSec: number;
+  rrCandidateConfirmCount: number;
 }
 
 function createDefaultPersistedState(): PersistedRingSquadState {
@@ -294,6 +316,11 @@ function createDefaultPersistedState(): PersistedRingSquadState {
     recentAudits: [],
     recentLogs: [],
     lastExecutionError: '',
+    lastStableRrRatio: null,
+    lastStableAvgRange20Usd: null,
+    rrCandidateRatio: null,
+    rrCandidateCandleSec: 0,
+    rrCandidateConfirmCount: 0,
   };
 }
 
@@ -326,11 +353,26 @@ function loadPersistedState(): PersistedRingSquadState {
 }
 
 function savePersistedState(): void {
+  const tmpPath = `${STATE_FILE_PATH}.tmp.${process.pid}.${Date.now()}`;
   try {
-    fs.writeFileSync(STATE_FILE_PATH, JSON.stringify(state, null, 2), 'utf-8');
+    fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), 'utf-8');
+    fs.renameSync(tmpPath, STATE_FILE_PATH);
   } catch {
-    // Non-fatal in read-only environments
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup error
+    }
+    try {
+      fs.writeFileSync(STATE_FILE_PATH, JSON.stringify(state, null, 2), 'utf-8');
+    } catch {
+      // Non-fatal in read-only environments
+    }
   }
+}
+
+export function flushRingSquadStateNow(): void {
+  savePersistedState();
 }
 
 function makeLogId(): string {
@@ -1319,18 +1361,254 @@ function analyzeM15IctStructure(params: {
   };
 }
 
+export interface DynamicRrHysteresisState {
+  lastStableRrRatio: number | null;
+  lastStableAvgRange20Usd: number | null;
+  rrCandidateRatio: number | null;
+  rrCandidateCandleSec: number;
+  rrCandidateConfirmCount: number;
+}
+
+export interface CalculateDynamicRrResult {
+  rrRatio: number;
+  tpDistanceUsd: number;
+  avgRange20Usd: number;
+  sessionTpCapUsd: number;
+  rrMode: 'EXPANSION_2X_PLUS' | 'ADAPTIVE_CAPPED' | 'HYSTERESIS_HELD' | 'BLOCKED_SAFETY_FLOOR';
+  rrHysteresisHeld: boolean;
+  rrSafetyFloorBlocked: boolean;
+  rrRationale: string;
+  nextHysteresisState: DynamicRrHysteresisState;
+}
+
+const RR_SAFETY_FLOOR = 1.2;
+const RR_HYSTERESIS_DELTA_THRESHOLD = 0.15;
+const RR_HYSTERESIS_CONFIRM_CANDLES = 2;
+
 /**
- * Dynamic Structural SL + Absolute RR 1:2 + Risk-Stabilized Auto-Lot Plan (Agent 6 Validation)
- * Anchor priority (User Confirmed): Swing Sweep -> Order Block -> FVG
- * Buffer: (0.25 x ATR M15 + $0.22 fixed spread)
- * Agent 6 Fine-Tuned Validation:
- *  - < 0.5 x ATR M15 -> widen to (0.5 x ATR M15 + $0.22)
- *  - > 1.5 x ATR M15:
- *      (a) Try nearer valid protective structural zone (OB / FVG / Market Structure Demand/Supply / M15 Protected Swing) within [0.5x, 1.5x ATR]
- *      (b) If core structure & confluence are valid and raw distance <= 3.25x ATR -> CAP SL to 1.5x ATR (CAPPED_MAX_ATR) keeping RR 1:2 & Risk-Stabilized Auto-Lot
- *      (c) Only REJECTED_MAX_ATR when structure/confluence is invalid or anchor is disconnected (> 3.25x ATR)
+ * Dynamic RR Calculator for Tim ICT Ring Squad (Agent 6):
+ * 1. Safety Floor Absolut 1.2x: jika 1.2x SL > 80% rata-rata range 20 candle M15 -> BLOKIR ENTRY ICT sepenuhnya.
+ * 2. Session-Aware Cap: Asia ($10–$12) vs London/NewYork/Overlap ($15–$20), jaga RR 2.0x+ saat ekspansi London/NY.
+ * 3. Hysteresis Anti-Flicker: jangan ubah RR dari level stabil kecuali perubahan range > 15% DAN bertahan >= 2 candle M15.
  */
-function buildDynamicStructuralRiskPlan(params: {
+export function calculateDynamicRR(params: {
+  slDistanceUsd: number;
+  atrM15: number;
+  m15Bars?: RingOhlcBar[];
+  avgRange20UsdOverride?: number;
+  activeSession?: string;
+  momentumPhase?: MomentumPhase;
+  adxM15?: number;
+  latestCandleSec?: number;
+  hysteresisState?: DynamicRrHysteresisState;
+}): CalculateDynamicRrResult {
+  const safeSl = Math.max(0.5, Number(params.slDistanceUsd) || 1.5);
+  const safeAtr = Math.max(0.8, Number(params.atrM15) || 2.5);
+  const bars20 = Array.isArray(params.m15Bars) ? params.m15Bars.slice(-20) : [];
+
+  let avgRange20Usd: number;
+  if (
+    typeof params.avgRange20UsdOverride === 'number' &&
+    Number.isFinite(params.avgRange20UsdOverride) &&
+    params.avgRange20UsdOverride > 0
+  ) {
+    avgRange20Usd = Number(params.avgRange20UsdOverride.toFixed(2));
+  } else if (bars20.length > 0) {
+    const sumRange = bars20.reduce((acc, b) => acc + Math.max(0, Number(b.high) - Number(b.low)), 0);
+    avgRange20Usd = Number(Math.max(1.0, sumRange / bars20.length).toFixed(2));
+  } else {
+    avgRange20Usd = Number(Math.max(2.0, safeAtr * 1.15).toFixed(2));
+  }
+
+  const latestCandleSec =
+    typeof params.latestCandleSec === 'number' && Number.isFinite(params.latestCandleSec)
+      ? Math.floor(params.latestCandleSec)
+      : bars20.length > 0 && typeof bars20[bars20.length - 1].timeSec === 'number'
+        ? Math.floor(bars20[bars20.length - 1].timeSec!)
+        : Math.floor(Date.now() / (15 * 60_000)) * (15 * 60);
+
+  const sessionLower = String(params.activeSession || '').toLowerCase();
+  const isAsiaSession =
+    sessionLower.includes('asia') ||
+    sessionLower.includes('tokyo') ||
+    sessionLower.includes('sydney');
+
+  const maxRangeCapacityUsd = Number((avgRange20Usd * 0.8).toFixed(2));
+  const sessionTpCapUsd = isAsiaSession
+    ? Number(Math.max(10, Math.min(12, maxRangeCapacityUsd)).toFixed(2))
+    : Number(Math.max(15, Math.min(20, maxRangeCapacityUsd)).toFixed(2));
+
+  const prevHyst: DynamicRrHysteresisState = params.hysteresisState ?? {
+    lastStableRrRatio: null,
+    lastStableAvgRange20Usd: null,
+    rrCandidateRatio: null,
+    rrCandidateCandleSec: 0,
+    rrCandidateConfirmCount: 0,
+  };
+
+  // 1. SAFETY FLOOR ABSOLUT 1.2x (selalu diprioritaskan sebelum hysteresis — nol entry dengan RR < 1.2x)
+  const minFloorTpUsd = Number((safeSl * RR_SAFETY_FLOOR).toFixed(2));
+  if (minFloorTpUsd > maxRangeCapacityUsd) {
+    const infeasibleRr = Number(Math.max(0.1, maxRangeCapacityUsd / safeSl).toFixed(2));
+    return {
+      rrRatio: infeasibleRr,
+      tpDistanceUsd: maxRangeCapacityUsd,
+      avgRange20Usd,
+      sessionTpCapUsd,
+      rrMode: 'BLOCKED_SAFETY_FLOOR',
+      rrHysteresisHeld: false,
+      rrSafetyFloorBlocked: true,
+      rrRationale: `RR_BELOW_SAFETY_FLOOR: 1.2× SL ($${minFloorTpUsd.toFixed(2)}) > 80% AvgRange20 M15 ($${maxRangeCapacityUsd.toFixed(2)} dari $${avgRange20Usd.toFixed(2)}) — pasar terlalu sempit, entry ICT DIBLOKIR.`,
+      nextHysteresisState: { ...prevHyst },
+    };
+  }
+
+  // 2. Hitung Raw Target RR Adaptif sesuai kapasitas range 80% & Session-Aware TP Cap
+  const effectiveTpCeilingUsd = Math.min(maxRangeCapacityUsd, sessionTpCapUsd);
+  const adxM15 = Number(params.adxM15) || 0;
+  const isExpansionMajor = !isAsiaSession && params.momentumPhase === 'EXPANSION';
+
+  let rawCandidateRr = RR_RATIO;
+  let rawMode: 'EXPANSION_2X_PLUS' | 'ADAPTIVE_CAPPED' = 'EXPANSION_2X_PLUS';
+
+  if (safeSl * 2.0 <= effectiveTpCeilingUsd) {
+    if (isExpansionMajor && adxM15 >= 40 && safeSl * 2.2 <= effectiveTpCeilingUsd) {
+      rawCandidateRr = 2.2;
+    } else {
+      rawCandidateRr = 2.0;
+    }
+    rawMode = 'EXPANSION_2X_PLUS';
+  } else {
+    const rawFeasible = Math.floor((effectiveTpCeilingUsd / safeSl) * 10) / 10;
+    if (isAsiaSession) {
+      // Sesi Asia: turunkan adaptif ke 1.5x (atau floor 1.2x) dengan cap $10–$12
+      rawCandidateRr = rawFeasible >= 1.5 ? 1.5 : Math.max(RR_SAFETY_FLOOR, rawFeasible);
+    } else {
+      // Sesi London / NY / Overlap: turunkan adaptif (mis. 1.8x / 1.5x) sesuai cap $15–$20
+      rawCandidateRr = Math.max(RR_SAFETY_FLOOR, Math.min(1.9, rawFeasible));
+    }
+    rawCandidateRr = Number(rawCandidateRr.toFixed(2));
+    rawMode = 'ADAPTIVE_CAPPED';
+  }
+
+  // 3. Hysteresis Anti-Flicker: jangan ubah RR stabil kecuali ΔRange > 15% DAN bertahan >= 2 candle M15
+  let finalRr = rawCandidateRr;
+  let finalMode: CalculateDynamicRrResult['rrMode'] = rawMode;
+  let rrHysteresisHeld = false;
+  let nextHysteresisState: DynamicRrHysteresisState;
+  let rrRationale = '';
+
+  const hasPrevStable =
+    prevHyst.lastStableRrRatio !== null &&
+    prevHyst.lastStableAvgRange20Usd !== null &&
+    prevHyst.lastStableAvgRange20Usd > 0;
+
+  if (!hasPrevStable) {
+    nextHysteresisState = {
+      lastStableRrRatio: finalRr,
+      lastStableAvgRange20Usd: avgRange20Usd,
+      rrCandidateRatio: null,
+      rrCandidateCandleSec: 0,
+      rrCandidateConfirmCount: 0,
+    };
+    rrRationale =
+      rawMode === 'EXPANSION_2X_PLUS'
+        ? `Dynamic RR ${finalRr.toFixed(1)}× (${isAsiaSession ? 'Asia' : params.activeSession || 'Major'} · Cap $${sessionTpCapUsd.toFixed(2)} · 80% AvgRange20 $${maxRangeCapacityUsd.toFixed(2)}).`
+        : `Dynamic RR Adaptif ${finalRr.toFixed(1)}× (2.0× melampaui batas $${effectiveTpCeilingUsd.toFixed(2)} · Cap ${isAsiaSession ? 'Asia $10–$12' : 'Major $15–$20'}).`;
+  } else if (Math.abs(rawCandidateRr - prevHyst.lastStableRrRatio!) < 0.05) {
+    finalRr = prevHyst.lastStableRrRatio!;
+    nextHysteresisState = {
+      lastStableRrRatio: finalRr,
+      lastStableAvgRange20Usd: prevHyst.lastStableAvgRange20Usd,
+      rrCandidateRatio: null,
+      rrCandidateCandleSec: 0,
+      rrCandidateConfirmCount: 0,
+    };
+    rrRationale = `Dynamic RR stabil ${finalRr.toFixed(1)}× (AvgRange20 $${avgRange20Usd.toFixed(2)} · Cap $${sessionTpCapUsd.toFixed(2)}).`;
+  } else {
+    const prevStableRr = prevHyst.lastStableRrRatio!;
+    const prevStableRange = prevHyst.lastStableAvgRange20Usd!;
+    const rangeDeltaPct = Math.abs(avgRange20Usd - prevStableRange) / prevStableRange;
+
+    if (rangeDeltaPct <= RR_HYSTERESIS_DELTA_THRESHOLD) {
+      finalRr = prevStableRr;
+      finalMode = 'HYSTERESIS_HELD';
+      rrHysteresisHeld = true;
+      nextHysteresisState = {
+        lastStableRrRatio: prevStableRr,
+        lastStableAvgRange20Usd: prevStableRange,
+        rrCandidateRatio: null,
+        rrCandidateCandleSec: 0,
+        rrCandidateConfirmCount: 0,
+      };
+      rrRationale = `Hysteresis Hold RR ${finalRr.toFixed(1)}× (ΔRange ${(rangeDeltaPct * 100).toFixed(1)}% ≤ 15% dari baseline $${prevStableRange.toFixed(2)} — cegah flicker).`;
+    } else {
+      const sameShiftDir =
+        prevHyst.rrCandidateRatio !== null &&
+        Math.sign(rawCandidateRr - prevStableRr) === Math.sign(prevHyst.rrCandidateRatio - prevStableRr);
+      let nextConfirmCount = 1;
+      if (sameShiftDir) {
+        nextConfirmCount =
+          latestCandleSec !== prevHyst.rrCandidateCandleSec
+            ? prevHyst.rrCandidateConfirmCount + 1
+            : Math.max(1, prevHyst.rrCandidateConfirmCount);
+      }
+
+      if (nextConfirmCount >= RR_HYSTERESIS_CONFIRM_CANDLES) {
+        finalRr = rawCandidateRr;
+        finalMode = rawMode;
+        rrHysteresisHeld = false;
+        nextHysteresisState = {
+          lastStableRrRatio: finalRr,
+          lastStableAvgRange20Usd: avgRange20Usd,
+          rrCandidateRatio: null,
+          rrCandidateCandleSec: 0,
+          rrCandidateConfirmCount: 0,
+        };
+        rrRationale = `Dynamic RR beralih ke ${finalRr.toFixed(1)}× (ΔRange ${(rangeDeltaPct * 100).toFixed(1)}% > 15% terkonfirmasi ${nextConfirmCount} candle M15 · Cap $${sessionTpCapUsd.toFixed(2)}).`;
+      } else {
+        finalRr = prevStableRr;
+        finalMode = 'HYSTERESIS_HELD';
+        rrHysteresisHeld = true;
+        nextHysteresisState = {
+          lastStableRrRatio: prevStableRr,
+          lastStableAvgRange20Usd: prevStableRange,
+          rrCandidateRatio: rawCandidateRr,
+          rrCandidateCandleSec: latestCandleSec,
+          rrCandidateConfirmCount: nextConfirmCount,
+        };
+        rrRationale = `Hysteresis Hold RR ${finalRr.toFixed(1)}× (ΔRange ${(rangeDeltaPct * 100).toFixed(1)}% > 15% baru ${nextConfirmCount}/${RR_HYSTERESIS_CONFIRM_CANDLES} candle M15 — kandidat ${rawCandidateRr.toFixed(1)}× ditahan cegah flicker).`;
+      }
+    }
+  }
+
+  let tpDistanceUsd = Number((safeSl * finalRr).toFixed(2));
+  if (finalMode === 'ADAPTIVE_CAPPED' && tpDistanceUsd > effectiveTpCeilingUsd && effectiveTpCeilingUsd >= minFloorTpUsd) {
+    tpDistanceUsd = Number(effectiveTpCeilingUsd.toFixed(2));
+    finalRr = Number(Math.max(RR_SAFETY_FLOOR, tpDistanceUsd / safeSl).toFixed(2));
+  }
+
+  return {
+    rrRatio: finalRr,
+    tpDistanceUsd,
+    avgRange20Usd,
+    sessionTpCapUsd,
+    rrMode: finalMode,
+    rrHysteresisHeld,
+    rrSafetyFloorBlocked: false,
+    rrRationale,
+    nextHysteresisState,
+  };
+}
+
+/**
+ * Dynamic Structural SL + Adaptive Dynamic RR (Safety Floor 1.2x + Hysteresis + Session Cap) + Risk-Stabilized Auto-Lot Plan (Agent 6 Validation)
+ * Anchor priority:
+ *  - Standar: Swing Sweep -> Order Block -> FVG
+ *  - Anchor Relaxation (ADX M15 > 35 & EXPANSION) / Expansion Override OTE (35–50%): (Sweep OR OB OR FVG)
+ * Buffer: (0.25 x ATR M15 + $0.22 fixed spread)
+ */
+export function buildDynamicStructuralRiskPlan(params: {
   bias: RingSquadBiasDirection;
   bid: number;
   ask: number;
@@ -1343,6 +1621,13 @@ function buildDynamicStructuralRiskPlan(params: {
   adxM15: number;
   plusDiM15: number;
   minusDiM15: number;
+  momentumPhase?: MomentumPhase;
+  m15Bars?: RingOhlcBar[];
+  activeSession?: string;
+  expansionOverrideOteActive?: boolean;
+  htfContext?: HtfContextGuardSnapshot | null;
+  hysteresisState?: DynamicRrHysteresisState;
+  onUpdateHysteresisState?: (next: DynamicRrHysteresisState) => void;
 }): RingSquadDynamicRiskPlan {
   const {
     bias,
@@ -1357,6 +1642,13 @@ function buildDynamicStructuralRiskPlan(params: {
     adxM15,
     plusDiM15,
     minusDiM15,
+    momentumPhase,
+    m15Bars,
+    activeSession,
+    expansionOverrideOteActive = false,
+    htfContext,
+    hysteresisState,
+    onUpdateHysteresisState,
   } = params;
   const safeAtr = Math.max(0.8, Number(atrM15) || 2.5);
   const bufferUsd = Number((0.25 * safeAtr + FIXED_SPREAD_USD).toFixed(2));
@@ -1367,39 +1659,82 @@ function buildDynamicStructuralRiskPlan(params: {
   const targetRiskUsd = Number((BASE_RISK_USD_PER_LEVEL * Math.max(1, scaleLevel)).toFixed(2));
 
   const entryRef = bias === 'BUY' ? (ask || bid) : bias === 'SELL' ? (bid || ask) : (bid + ask) / 2;
+  const anchorRelaxationActive = Boolean(adxM15 > 35 && momentumPhase === 'EXPANSION');
 
   let anchorType: RingSquadSlAnchorType = 'NONE';
   let anchorPrice: number | null = null;
 
   if ((bias === 'BUY' || bias === 'SELL') && entryRef > 0) {
-    // 1. Priority 1: Swing Sweep Low/High
-    const sweepCandidate = ict.sweepMss.sweepExtremePrice ?? ict.sweepMss.levelPrice;
-    if (
-      ict.sweepMss.detected &&
-      sweepCandidate !== null &&
-      ((bias === 'BUY' && sweepCandidate < entryRef) || (bias === 'SELL' && sweepCandidate > entryRef))
-    ) {
-      anchorType = 'SWEEP';
-      anchorPrice = Number(sweepCandidate.toFixed(2));
-    }
-    // 2. Priority 2: Order Block Low/High
-    if (anchorType === 'NONE' && ict.orderBlock.detected) {
-      const obCandidate = bias === 'BUY' ? ict.orderBlock.low : ict.orderBlock.high;
-      if (
-        obCandidate !== null &&
-        ((bias === 'BUY' && obCandidate < entryRef) || (bias === 'SELL' && obCandidate > entryRef))
-      ) {
+    const isProtective = (price: number | null | undefined): price is number =>
+      price !== null &&
+      price !== undefined &&
+      Number.isFinite(price) &&
+      ((bias === 'BUY' && price < entryRef) || (bias === 'SELL' && price > entryRef));
+
+    const sweepCandidate = ict.sweepMss.detected
+      ? ict.sweepMss.sweepExtremePrice ?? ict.sweepMss.levelPrice
+      : null;
+    const obCandidate = ict.orderBlock.detected
+      ? bias === 'BUY'
+        ? ict.orderBlock.low
+        : ict.orderBlock.high
+      : null;
+    const fvgCandidate = ict.fvg.detected
+      ? bias === 'BUY'
+        ? ict.fvg.low
+        : ict.fvg.high
+      : null;
+
+    if (anchorRelaxationActive || expansionOverrideOteActive) {
+      // Anchor Relaxation (ADX M15 > 35 & EXPANSION): (Sweep OR OB OR FVG) — FVG/OB tunggal valid langsung menjadi anchor Grade A
+      const relaxedCandidates: Array<{
+        type: RingSquadSlAnchorType;
+        price: number;
+        slDist: number;
+        inIdealBand: boolean;
+        priorityWeight: number;
+      }> = [];
+      const addRelaxed = (type: RingSquadSlAnchorType, rawPrice: number | null | undefined, priorityWeight: number) => {
+        if (!isProtective(rawPrice)) return;
+        const price = Number(rawPrice.toFixed(2));
+        const slDist = Number(
+          Math.max(0.05, bias === 'BUY' ? entryRef - (price - bufferUsd) : price + bufferUsd - entryRef).toFixed(2)
+        );
+        const inIdealBand = slDist >= minAtrPureUsd && slDist <= maxAtrSlUsd;
+        relaxedCandidates.push({ type, price, slDist, inIdealBand, priorityWeight });
+      };
+
+      // Saat Expansion Override OTE (35–50%) aktif, prioritaskan FVG/OB fresh di area tersebut sebagai anchor SL alternatif
+      if (expansionOverrideOteActive) {
+        addRelaxed('FVG', fvgCandidate, ict.fvg.tapped ? 1 : 2);
+        addRelaxed('OB', obCandidate, ict.orderBlock.retesting ? 1 : 2);
+        addRelaxed('SWEEP', sweepCandidate, 3);
+      } else {
+        addRelaxed('FVG', fvgCandidate, ict.fvg.tapped ? 1 : 2);
+        addRelaxed('OB', obCandidate, ict.orderBlock.retesting ? 1 : 2);
+        addRelaxed('SWEEP', sweepCandidate, 2);
+      }
+
+      if (relaxedCandidates.length > 0) {
+        relaxedCandidates.sort((a, b) => {
+          if (a.inIdealBand !== b.inIdealBand) return a.inIdealBand ? -1 : 1;
+          if (a.priorityWeight !== b.priorityWeight) return a.priorityWeight - b.priorityWeight;
+          return a.slDist - b.slDist;
+        });
+        anchorType = relaxedCandidates[0].type;
+        anchorPrice = relaxedCandidates[0].price;
+      }
+    } else {
+      // Mode Standar: Prioritas Hierarki Sweep -> Order Block -> FVG
+      if (isProtective(sweepCandidate)) {
+        anchorType = 'SWEEP';
+        anchorPrice = Number(sweepCandidate.toFixed(2));
+      }
+      if (anchorType === 'NONE' && isProtective(obCandidate)) {
         anchorType = 'OB';
         anchorPrice = Number(obCandidate.toFixed(2));
       }
-    }
-    // 3. Priority 3: Fair Value Gap Low/High
-    if (anchorType === 'NONE' && ict.fvg.detected) {
-      const fvgCandidate = bias === 'BUY' ? ict.fvg.low : ict.fvg.high;
-      if (
-        fvgCandidate !== null &&
-        ((bias === 'BUY' && fvgCandidate < entryRef) || (bias === 'SELL' && fvgCandidate > entryRef))
-      ) {
+      if (anchorType === 'NONE' && isProtective(fvgCandidate)) {
         anchorType = 'FVG';
         anchorPrice = Number(fvgCandidate.toFixed(2));
       }
@@ -1409,7 +1744,9 @@ function buildDynamicStructuralRiskPlan(params: {
   let rawSlDistanceUsd = Number((0.85 * safeAtr + FIXED_SPREAD_USD).toFixed(2));
   let slDistanceUsd = rawSlDistanceUsd;
   let slValidationStatus: RingSquadSlValidationStatus = 'NO_ANCHOR';
-  let slValidationNote = `Menunggu anchor struktur M15 (Prioritas: Sweep → OB → FVG) · Estimasi SL $${slDistanceUsd.toFixed(2)}.`;
+  let slValidationNote = anchorRelaxationActive
+    ? `Menunggu anchor struktur M15 (Relaksasi ADX>35 EXPANSION: Sweep / OB / FVG) · Estimasi SL $${slDistanceUsd.toFixed(2)}.`
+    : `Menunggu anchor struktur M15 (Prioritas: Sweep → OB → FVG) · Estimasi SL $${slDistanceUsd.toFixed(2)}.`;
   let cappedFromRawSlUsd: number | undefined;
   let adjustedAnchorLabel: string | null = null;
 
@@ -1423,7 +1760,7 @@ function buildDynamicStructuralRiskPlan(params: {
     if (rawSlDistanceUsd < minAtrPureUsd) {
       slDistanceUsd = minAtrSlUsd;
       slValidationStatus = 'WIDENED_MIN_ATR';
-      slValidationNote = `Anchor ${anchorType} ($${anchorPrice.toFixed(2)}) jarak awal $${rawSlDistanceUsd.toFixed(2)} < 0.5× ATR ($${minAtrPureUsd.toFixed(2)}) → A6 lebarkan ke min $${slDistanceUsd.toFixed(2)} (0.5× ATR + $0.22).`;
+      slValidationNote = `Anchor ${anchorType}${anchorRelaxationActive ? ' [Relaksasi]' : ''} ($${anchorPrice.toFixed(2)}) jarak awal $${rawSlDistanceUsd.toFixed(2)} < 0.5× ATR ($${minAtrPureUsd.toFixed(2)}) → A6 lebarkan ke min $${slDistanceUsd.toFixed(2)} (0.5× ATR + $0.22).`;
     } else if (rawSlDistanceUsd > maxAtrSlUsd) {
       // Cari struktur/zona protektif terdekat yang valid dalam rentang [0.5x ATR, 1.5x ATR] sebelum cap langsung ke 1.5x ATR
       const nearerCandidates: Array<{ label: string; price: number; slDist: number }> = [];
@@ -1469,13 +1806,13 @@ function buildDynamicStructuralRiskPlan(params: {
         adjustedAnchorLabel = `${bestNearer.label} ($${bestNearer.price.toFixed(2)})`;
         slDistanceUsd = bestNearer.slDist;
         slValidationStatus = 'CAPPED_MAX_ATR';
-        slValidationNote = `CAPPED A6: Anchor ${anchorType} ($${anchorPrice.toFixed(2)}) jarak $${rawSlDistanceUsd.toFixed(2)} > 1.5× ATR → disesuaikan ke struktur terdekat ${bestNearer.label} ($${bestNearer.price.toFixed(2)} · SL $${slDistanceUsd.toFixed(2)} / ${(slDistanceUsd / safeAtr).toFixed(2)}× ATR · RR 1:2).`;
+        slValidationNote = `CAPPED A6: Anchor ${anchorType} ($${anchorPrice.toFixed(2)}) jarak $${rawSlDistanceUsd.toFixed(2)} > 1.5× ATR → disesuaikan ke struktur terdekat ${bestNearer.label} ($${bestNearer.price.toFixed(2)} · SL $${slDistanceUsd.toFixed(2)} / ${(slDistanceUsd / safeAtr).toFixed(2)}× ATR).`;
       } else if (hasValidStructureAndConfluence && rawSlDistanceUsd <= maxCappableRawUsd) {
         cappedFromRawSlUsd = rawSlDistanceUsd;
         adjustedAnchorLabel = `Cap Plafon 1.50× ATR ($${maxAtrSlUsd.toFixed(2)})`;
         slDistanceUsd = maxAtrSlUsd;
         slValidationStatus = 'CAPPED_MAX_ATR';
-        slValidationNote = `CAPPED A6: Anchor ${anchorType} ($${anchorPrice.toFixed(2)}) jarak awal $${rawSlDistanceUsd.toFixed(2)} > 1.5× ATR → dibatasi ke plafon $${slDistanceUsd.toFixed(2)} (1.50× ATR M15 · RR 1:2 · Auto-Lot terukur).`;
+        slValidationNote = `CAPPED A6: Anchor ${anchorType} ($${anchorPrice.toFixed(2)}) jarak awal $${rawSlDistanceUsd.toFixed(2)} > 1.5× ATR → dibatasi ke plafon $${slDistanceUsd.toFixed(2)} (1.50× ATR M15 · Auto-Lot terukur).`;
       } else {
         slDistanceUsd = rawSlDistanceUsd;
         slValidationStatus = 'REJECTED_MAX_ATR';
@@ -1484,13 +1821,30 @@ function buildDynamicStructuralRiskPlan(params: {
     } else {
       slDistanceUsd = rawSlDistanceUsd;
       slValidationStatus = 'VALID';
-      slValidationNote = `VALID A6: Anchor ${anchorType} ($${anchorPrice.toFixed(2)}) + buffer $${bufferUsd.toFixed(2)} → SL $${slDistanceUsd.toFixed(2)} (${(slDistanceUsd / safeAtr).toFixed(2)}× ATR M15).`;
+      slValidationNote = `VALID A6: Anchor ${anchorType}${anchorRelaxationActive ? ' [Relaksasi EXPANSION]' : ''} ($${anchorPrice.toFixed(2)}) + buffer $${bufferUsd.toFixed(2)} → SL $${slDistanceUsd.toFixed(2)} (${(slDistanceUsd / safeAtr).toFixed(2)}× ATR M15).`;
     }
   }
 
-  const tpDistanceUsd = Number((slDistanceUsd * RR_RATIO).toFixed(2));
+  // Dynamic RR (Safety Floor 1.2x + Hysteresis Anti-Flicker + Session-Aware Cap)
+  const dynamicRr = calculateDynamicRR({
+    slDistanceUsd,
+    atrM15: safeAtr,
+    m15Bars,
+    activeSession,
+    momentumPhase,
+    adxM15,
+    hysteresisState,
+  });
+  if (onUpdateHysteresisState) {
+    onUpdateHysteresisState(dynamicRr.nextHysteresisState);
+  }
+
+  const tpDistanceUsd = dynamicRr.tpDistanceUsd;
   const slToAtrRatio = Number((slDistanceUsd / safeAtr).toFixed(2));
   const calculatedLot = computeRiskStabilizedLot(targetRiskUsd, slDistanceUsd);
+  if (dynamicRr.rrSafetyFloorBlocked) {
+    slValidationNote = `${dynamicRr.rrRationale} (${slValidationNote})`;
+  }
 
   // Early Cut signal evaluation on active position: +DI/-DI M15 crosses against position with ADX > 22
   let earlyCutSignalActive = false;
@@ -1507,6 +1861,33 @@ function buildDynamicStructuralRiskPlan(params: {
     }
   }
 
+  // Passive Weekly Key Levels reference for TP target awareness / SL invalidation context (NEVER gates ICT entry)
+  const w1Supports = htfContext?.weeklyKeyLevels?.support ?? [];
+  const w1Resistances = htfContext?.weeklyKeyLevels?.resistance ?? [];
+  const nearestW1ResDist =
+    entryRef > 0 && w1Resistances.length > 0
+      ? Number(Math.max(0, w1Resistances[0] - entryRef).toFixed(2))
+      : null;
+  const nearestW1SupDist =
+    entryRef > 0 && w1Supports.length > 0
+      ? Number(Math.max(0, entryRef - w1Supports[0]).toFixed(2))
+      : null;
+  const weeklyKeyLevelsRef =
+    htfContext && (w1Supports.length > 0 || w1Resistances.length > 0)
+      ? {
+          support: w1Supports,
+          resistance: w1Resistances,
+          nearestResistanceUsd: nearestW1ResDist,
+          nearestSupportUsd: nearestW1SupDist,
+          note:
+            bias === 'BUY' && nearestW1ResDist !== null
+              ? `Referensi Pasif W1: Resistance terdekat $${w1Resistances[0].toFixed(2)} (+$${nearestW1ResDist.toFixed(2)} · acuan TP) · Support $${w1Supports[0]?.toFixed(2) ?? '-'}`
+              : bias === 'SELL' && nearestW1SupDist !== null
+                ? `Referensi Pasif W1: Support terdekat $${w1Supports[0].toFixed(2)} (-$${nearestW1SupDist.toFixed(2)} · acuan TP) · Resistance $${w1Resistances[0]?.toFixed(2) ?? '-'}`
+                : `Referensi Pasif W1 S/R: Sup ${w1Supports[0]?.toFixed(2) ?? '-'} / Res ${w1Resistances[0]?.toFixed(2) ?? '-'} (non-blocking).`,
+        }
+      : undefined;
+
   return {
     anchorType,
     anchorPrice,
@@ -1514,7 +1895,7 @@ function buildDynamicStructuralRiskPlan(params: {
     rawSlDistanceUsd,
     slDistanceUsd,
     tpDistanceUsd,
-    rrRatio: RR_RATIO,
+    rrRatio: dynamicRr.rrRatio,
     slToAtrRatio,
     minAtrSlUsd,
     maxAtrSlUsd,
@@ -1530,6 +1911,15 @@ function buildDynamicStructuralRiskPlan(params: {
     earlyCutAdxThreshold: EARLY_CUT_ADX_THRESHOLD,
     earlyCutSignalActive,
     earlyCutSummary,
+    rrMode: dynamicRr.rrMode,
+    avgRange20Usd: dynamicRr.avgRange20Usd,
+    sessionTpCapUsd: dynamicRr.sessionTpCapUsd,
+    rrHysteresisHeld: dynamicRr.rrHysteresisHeld,
+    rrSafetyFloorBlocked: dynamicRr.rrSafetyFloorBlocked,
+    rrRationale: dynamicRr.rrRationale,
+    anchorRelaxationActive,
+    expansionOverrideOteActive,
+    weeklyKeyLevelsRef,
   };
 }
 
@@ -2333,6 +2723,14 @@ function evaluateAiIndicatorVetoForRing(params: {
   strongBreakoutNote?: string;
   strongProposalConfluence: boolean;
   isWeekendWita?: boolean;
+  meja7FailClosed?: boolean;
+  meja7FailClosedReason?: string;
+  htfContext?: HtfContextGuardSnapshot | null;
+  crossTeamNetting?: {
+    blocked: boolean;
+    opposingTeam: string;
+    reason: string;
+  } | null;
   nowIso: string;
 }): RingSquadAiVetoGate & { bypassedOcoPauseSide?: boolean } {
   const {
@@ -2363,6 +2761,10 @@ function evaluateAiIndicatorVetoForRing(params: {
     strongBreakoutNote,
     strongProposalConfluence,
     isWeekendWita,
+    meja7FailClosed = false,
+    meja7FailClosedReason = '',
+    htfContext,
+    crossTeamNetting = null,
     nowIso,
   } = params;
 
@@ -2371,6 +2773,102 @@ function evaluateAiIndicatorVetoForRing(params: {
     atrM15,
     strongProposalConfluence,
   });
+
+  // Fail-Closed Default Safe State: jika Meja 7 (AI Brain) offline/error/timeout -> VETO otomatis NO NEW ENTRY
+  if (meja7FailClosed) {
+    return {
+      verdict: 'VETOED',
+      proposedDirection: proposalDirection,
+      biasAligned: false,
+      atrSafe: false,
+      sessionSafe: false,
+      dangerZoneClear: false,
+      aiGuardTier: 'VETO_KERAS',
+      spikeRatioVsBaseline: guard.rollingRatio,
+      confluencePenalty: guard.confluencePenalty,
+      slValidationRejected: false,
+      momentumExhaustedBlocked: false,
+      vetoAuthority: 'MEJA_7_AI_INDICATOR',
+      failClosedVeto: true,
+      atrCeilingUsd: guard.ceilingUsd,
+      effectiveSpreadUsd: guard.effectiveSpreadUsd,
+      observedSpreadUsd: guard.observedSpreadUsd,
+      sessionMaxSpreadUsd: guard.sessionMaxSpreadUsd,
+      meja5GuardTier: atrVolatilitySynergy?.meja5AtrGuard?.guardTier,
+      meja5GuardAdjustmentSummary: atrVolatilitySynergy?.meja5AtrGuard?.ringSquadAdjustment?.summary,
+      reasons: [
+        meja7FailClosedReason ||
+          'AI Brain Offline — Safe Mode (NO NEW ENTRY): Meja 7 menerapkan Fail-Closed VETO otomatis untuk entry baru Tim ICT.',
+      ],
+      headline: 'FAIL-CLOSED VETO MEJA 7 · AI BRAIN OFFLINE (NO NEW ENTRY)',
+      checkedAt: nowIso,
+    };
+  }
+
+  // HTF Monthly Context Hard Block (MN ADX > 30 melawan arah proposal Tim ICT)
+  const htfBlocksIctDirection = Boolean(
+    htfContext &&
+      htfContext.monthlyBias !== 'CHOPPY' &&
+      htfContext.monthlyAdx > 30 &&
+      ((proposalDirection === 'BUY' && !htfContext.allowsLongs) ||
+        (proposalDirection === 'SELL' && !htfContext.allowsShorts))
+  );
+  if (htfBlocksIctDirection && htfContext) {
+    return {
+      verdict: 'VETOED',
+      proposedDirection: proposalDirection,
+      biasAligned: false,
+      atrSafe: true,
+      sessionSafe: true,
+      dangerZoneClear: false,
+      aiGuardTier: 'VETO_KERAS',
+      spikeRatioVsBaseline: guard.rollingRatio,
+      confluencePenalty: guard.confluencePenalty,
+      slValidationRejected: false,
+      momentumExhaustedBlocked: false,
+      vetoAuthority: 'MEJA_7_AI_INDICATOR',
+      failClosedVeto: false,
+      atrCeilingUsd: guard.ceilingUsd,
+      effectiveSpreadUsd: guard.effectiveSpreadUsd,
+      observedSpreadUsd: guard.observedSpreadUsd,
+      sessionMaxSpreadUsd: guard.sessionMaxSpreadUsd,
+      meja5GuardTier: atrVolatilitySynergy?.meja5AtrGuard?.guardTier,
+      meja5GuardAdjustmentSummary: atrVolatilitySynergy?.meja5AtrGuard?.ringSquadAdjustment?.summary,
+      reasons: [
+        `HTF Context Block: Proposal ICT ${proposalDirection} ditahan melawan tren Monthly kuat (${htfContext.monthlyBias} ADX ${htfContext.monthlyAdx.toFixed(1)} > 30).`,
+      ],
+      headline: `HTF CONTEXT BLOCK · TREN MONTHLY ${htfContext.monthlyBias} (ADX ${htfContext.monthlyAdx.toFixed(1)})`,
+      checkedAt: nowIso,
+    };
+  }
+
+  // Global Cross-Tim Netting (Anti-Hedge): tahan mutlak jika Tim OCO memiliki posisi/pending aktif di arah berlawanan
+  if (crossTeamNetting?.blocked && (proposalDirection === 'BUY' || proposalDirection === 'SELL')) {
+    return {
+      verdict: 'VETOED',
+      proposedDirection: proposalDirection,
+      biasAligned: false,
+      atrSafe: true,
+      sessionSafe: true,
+      dangerZoneClear: false,
+      aiGuardTier: 'VETO_KERAS',
+      spikeRatioVsBaseline: guard.rollingRatio,
+      confluencePenalty: guard.confluencePenalty,
+      slValidationRejected: false,
+      momentumExhaustedBlocked: false,
+      vetoAuthority: 'MEJA_7_AI_INDICATOR',
+      failClosedVeto: false,
+      atrCeilingUsd: guard.ceilingUsd,
+      effectiveSpreadUsd: guard.effectiveSpreadUsd,
+      observedSpreadUsd: guard.observedSpreadUsd,
+      sessionMaxSpreadUsd: guard.sessionMaxSpreadUsd,
+      meja5GuardTier: atrVolatilitySynergy?.meja5AtrGuard?.guardTier,
+      meja5GuardAdjustmentSummary: atrVolatilitySynergy?.meja5AtrGuard?.ringSquadAdjustment?.summary,
+      reasons: [crossTeamNetting.reason],
+      headline: `CROSS-TIM NETTING BLOCK · ANTI-HEDGE (${proposalDirection} vs ${crossTeamNetting.opposingTeam || 'Tim OCO'})`,
+      checkedAt: nowIso,
+    };
+  }
   const m5Guard = atrVolatilitySynergy?.meja5AtrGuard;
   const m5RingAdj = m5Guard?.ringSquadAdjustment;
   const effectiveObservedSpread = Number(
@@ -2472,6 +2970,13 @@ function evaluateAiIndicatorVetoForRing(params: {
   if (slValidationRejected) {
     atrSafe = false;
     reasons.push(dynamicRiskPlan.slValidationNote);
+  }
+  if (dynamicRiskPlan.rrSafetyFloorBlocked) {
+    atrSafe = false;
+    reasons.push(
+      dynamicRiskPlan.rrRationale ||
+        'RR_BELOW_SAFETY_FLOOR: 1.2× SL melampaui 80% AvgRange20 M15 — entry ICT diblokir.'
+    );
   }
 
   // 2. Exclusive AI Indicator Volatility & Spread Guard (Harmonized with Meja 5)
@@ -2592,6 +3097,8 @@ function evaluateAiIndicatorVetoForRing(params: {
       sessionMaxSpreadUsd: guard.sessionMaxSpreadUsd,
       meja5GuardTier: m5Guard?.guardTier,
       meja5GuardAdjustmentSummary: m5RingAdj?.summary,
+      vetoAuthority: 'MEJA_7_AI_INDICATOR',
+      failClosedVeto: false,
       reasons,
       headline: momentumExhaustedBlocked
         ? `MOMENTUM_EXHAUSTED · TAHAN ${proposalDirection} M15 (${oppDir} DIIZINKAN)`
@@ -2614,7 +3121,7 @@ function evaluateAiIndicatorVetoForRing(params: {
   const approvedReason =
     `AI Indikator APPROVED [${guard.aiGuardTier} · ATR $${guard.unifiedAtrM15.toFixed(2)}/$${guard.ceilingUsd.toFixed(2)} · ${guard.rollingRatio.toFixed(2)}× baseline · Spread $${guard.effectiveSpreadUsd.toFixed(2)}]: ` +
     `${marketStructureSynergy.synergyMode === 'FULL_CONFLUENCE' ? 'Konfluensi Penuh M15+6TF+Struktur' : 'Intraday M15 Qualified'}, ` +
-    `SL Dinamis ${dynamicRiskPlan.anchorType} $${dynamicRiskPlan.slDistanceUsd.toFixed(2)} (${dynamicRiskPlan.slToAtrRatio.toFixed(2)}× ATR)${slCapTag} · TP RR 1:2 $${dynamicRiskPlan.tpDistanceUsd.toFixed(2)} · Lot ${dynamicRiskPlan.calculatedLot.toFixed(2)}.` +
+    `SL Dinamis ${dynamicRiskPlan.anchorType}${dynamicRiskPlan.anchorRelaxationActive ? ' (Relaksasi)' : ''} $${dynamicRiskPlan.slDistanceUsd.toFixed(2)} (${dynamicRiskPlan.slToAtrRatio.toFixed(2)}× ATR)${slCapTag} · TP Dynamic RR 1:${dynamicRiskPlan.rrRatio.toFixed(1)} $${dynamicRiskPlan.tpDistanceUsd.toFixed(2)} · Lot ${dynamicRiskPlan.calculatedLot.toFixed(2)}.` +
     oppositeExhaustionNote +
     (combinedToleranceNote ? ` · ${combinedToleranceNote}` : '');
 
@@ -2638,9 +3145,11 @@ function evaluateAiIndicatorVetoForRing(params: {
     sessionMaxSpreadUsd: guard.sessionMaxSpreadUsd,
     meja5GuardTier: m5Guard?.guardTier,
     meja5GuardAdjustmentSummary: m5RingAdj?.summary,
+    vetoAuthority: 'MEJA_7_AI_INDICATOR',
+    failClosedVeto: false,
     reasons: [approvedReason],
     bypassedOcoPauseSide,
-    headline: `APPROVED AI INDIKATOR (${guard.aiGuardTier}) · EKSEKUSI ${proposalDirection} RR 1:2`,
+    headline: `APPROVED AI INDIKATOR (${guard.aiGuardTier}) · EKSEKUSI ${proposalDirection} RR 1:${dynamicRiskPlan.rrRatio.toFixed(1)}`,
     checkedAt: nowIso,
   };
 }
@@ -3445,9 +3954,11 @@ export async function evaluateAndRunRingSquad(
     bias,
   });
 
-  // 4C. Evaluasi Awal Peta Struktur ICT M15 Aktif (Dealing Range + OB + FVG + OTE) & Validitas Konfluensi
+  // 4C. Evaluasi Awal Peta Struktur ICT M15 Aktif (Dealing Range + OB + FVG + OTE + Expansion Override OTE 35–50%) & Validitas Konfluensi
   const drZone = ict.dealingRange?.zone ?? 'EQUILIBRIUM';
   const retracePct = ict.ote.retracementPct;
+  const activeMomentumPhase: MomentumPhase =
+    ctx.topDown6Tf?.momentumPhase ?? ctx.atrVolatilitySynergy?.adxMomentumPhase ?? 'CHOPPY';
   const expectedPdSide: 'BULLISH' | 'BEARISH' | 'NONE' =
     bias === 'BUY' ? 'BULLISH' : bias === 'SELL' ? 'BEARISH' : 'NONE';
   const obRetestValid = Boolean(
@@ -3468,13 +3979,28 @@ export async function evaluateAndRunRingSquad(
       ict.sweepMss.detected &&
       ict.sweepMss.mssConfirmed
   );
+  // Agent 5 Expansion Override OTE: saat ADX M15 > 40 & EXPANSION, izinkan entry di zona 35–50% dengan FVG/OB fresh sebagai trigger & anchor SL alternatif
+  const inExpansionOteBand = retracePct >= 35 && retracePct <= 50;
+  const expansionOverrideOteActive = Boolean(
+    bias !== 'NEUTRAL' &&
+      ict.dealingRange !== null &&
+      safeAdxM15 > 40 &&
+      activeMomentumPhase === 'EXPANSION' &&
+      inExpansionOteBand &&
+      (obRetestValid || fvgTapValid)
+  );
+  // Agent 6 Anchor Relaxation: saat ADX M15 > 35 & EXPANSION, FVG/OB tunggal valid layak Grade A tanpa wajib menunggu Sweep
+  const anchorRelaxationActive = Boolean(
+    safeAdxM15 > 35 && activeMomentumPhase === 'EXPANSION'
+  );
   const mapZoneAligned = Boolean(
     bias !== 'NEUTRAL' &&
       ict.dealingRange !== null &&
-      ((bias === 'BUY' &&
-        (drZone === 'DISCOUNT' ||
-          ict.ote.inSweetOte ||
-          (drZone === 'EQUILIBRIUM' && retracePct >= 48 && (obRetestValid || fvgTapValid)))) ||
+      (expansionOverrideOteActive ||
+        (bias === 'BUY' &&
+          (drZone === 'DISCOUNT' ||
+            ict.ote.inSweetOte ||
+            (drZone === 'EQUILIBRIUM' && retracePct >= 48 && (obRetestValid || fvgTapValid)))) ||
         (bias === 'SELL' &&
           (drZone === 'PREMIUM' ||
             ict.ote.inSweetOte ||
@@ -3483,9 +4009,19 @@ export async function evaluateAndRunRingSquad(
   const mapPdArrayTriggered = obRetestValid || fvgTapValid || sweetOteSweepMssValid;
   const ictMapEntryAligned = mapZoneAligned && mapPdArrayTriggered;
   const hasEntryTrigger = ictMapEntryAligned;
+  const expansionOteBonus = expansionOverrideOteActive ? 16 : 0;
+  const anchorRelaxationBonus =
+    anchorRelaxationActive && (obRetestValid || fvgTapValid) && !ict.sweepMss.detected ? 12 : 0;
   const effectiveConfluenceScore = Math.max(
     0,
-    Math.min(100, ict.confluenceScore + Math.max(0, sixTfAdxDiffSynergy.scoreDelta) + synergyBonus)
+    Math.min(
+      100,
+      ict.confluenceScore +
+        Math.max(0, sixTfAdxDiffSynergy.scoreDelta) +
+        synergyBonus +
+        expansionOteBonus +
+        anchorRelaxationBonus
+    )
   );
   const baseThresholdBeforeGuard = Math.min(90, BASE_MIN_CONFLUENCE + state.adaptiveMinScoreBoost);
   const opposingZoneBlocksSetup =
@@ -3512,7 +4048,7 @@ export async function evaluateAndRunRingSquad(
     strongProposalConfluence,
   });
 
-  // 4C-2. Dynamic Structural SL Plan + Absolute RR 1:2 + Risk-Stabilized Auto-Lot (Agent 6 Validation + Cap Anchor OB)
+  // 4C-2. Dynamic Structural SL Plan + Dynamic RR (Safety Floor 1.2x + Hysteresis + Session Cap) + Risk-Stabilized Auto-Lot (Agent 6 Validation)
   const dynamicRiskPlan = buildDynamicStructuralRiskPlan({
     bias,
     bid: safeBid,
@@ -3526,6 +4062,34 @@ export async function evaluateAndRunRingSquad(
     adxM15: safeAdxM15,
     plusDiM15: safePlusDiM15,
     minusDiM15: safeMinusDiM15,
+    momentumPhase: activeMomentumPhase,
+    m15Bars: Array.isArray(ctx.m15Bars) ? ctx.m15Bars : [],
+    activeSession: kz.activeSession,
+    expansionOverrideOteActive,
+    htfContext: ctx.htfContext ?? null,
+    hysteresisState: {
+      lastStableRrRatio: state.lastStableRrRatio,
+      lastStableAvgRange20Usd: state.lastStableAvgRange20Usd,
+      rrCandidateRatio: state.rrCandidateRatio,
+      rrCandidateCandleSec: state.rrCandidateCandleSec,
+      rrCandidateConfirmCount: state.rrCandidateConfirmCount,
+    },
+    onUpdateHysteresisState: (nextHyst) => {
+      const changed =
+        state.lastStableRrRatio !== nextHyst.lastStableRrRatio ||
+        state.lastStableAvgRange20Usd !== nextHyst.lastStableAvgRange20Usd ||
+        state.rrCandidateRatio !== nextHyst.rrCandidateRatio ||
+        state.rrCandidateCandleSec !== nextHyst.rrCandidateCandleSec ||
+        state.rrCandidateConfirmCount !== nextHyst.rrCandidateConfirmCount;
+      if (changed) {
+        state.lastStableRrRatio = nextHyst.lastStableRrRatio;
+        state.lastStableAvgRange20Usd = nextHyst.lastStableAvgRange20Usd;
+        state.rrCandidateRatio = nextHyst.rrCandidateRatio;
+        state.rrCandidateCandleSec = nextHyst.rrCandidateCandleSec;
+        state.rrCandidateConfirmCount = nextHyst.rrCandidateConfirmCount;
+        savePersistedState();
+      }
+    },
   });
 
   // 4D. Auto-Decay 15 Menit (25% -> Baseline 0) untuk adaptiveMinScoreBoost Ring Squad saat pasar sepi entry
@@ -3773,6 +4337,8 @@ export async function evaluateAndRunRingSquad(
   const selectiveStructurePassed =
     ictAlignmentMode !== 'COUNTER_SELECTIVE' || ictCleanStructureOrPullbackMet;
   const proposalReady =
+    !ctx.meja7FailClosed &&
+    !dynamicRiskPlan.rrSafetyFloorBlocked &&
     bias !== 'NEUTRAL' &&
     !state.activeTrade &&
     !inPostLossCooldown &&
@@ -3785,7 +4351,52 @@ export async function evaluateAndRunRingSquad(
   const proposalDirection: 'BUY' | 'SELL' | 'NONE' =
     proposalReady && (bias === 'BUY' || bias === 'SELL') ? bias : 'NONE';
 
-  // 5. Mandatory Exclusive AI Indicator Pre-Entry VETO Check (termasuk Momentum Exhaustion & Timing Retrace khusus entry baru Tim ICT)
+  const evaluateCrossTeamNettingForIctDir = (
+    dir: 'BUY' | 'SELL'
+  ): { blocked: boolean; opposingTeam: string; reason: string } => {
+    if (ctx.crossTeamNettingEvaluator) {
+      return ctx.crossTeamNettingEvaluator(dir);
+    }
+    const opposingDir = dir === 'BUY' ? 'SELL' : 'BUY';
+    const opposingOpen = (ctx.allBrokerPositions || []).find((p) => {
+      const pDir = String(p.direction || '').toUpperCase();
+      return pDir === opposingDir && !isRingSquadBrokerPosition(p);
+    });
+    if (opposingOpen) {
+      return {
+        blocked: true,
+        opposingTeam: 'Tim OCO',
+        reason: `Cross-Tim Netting: Ditahan karena Tim OCO memiliki posisi ${opposingDir} aktif (Anti-Hedge)`,
+      };
+    }
+    const opposingPending = (ctx.pendingOcoOrders || []).find((po) => {
+      const rawType = String(po.direction || po.orderType || po.type || '').toUpperCase();
+      const pDir = rawType.includes('BUY') ? 'BUY' : rawType.includes('SELL') ? 'SELL' : '';
+      const cUp = String(po.comment || '').toUpperCase();
+      const isRingPend =
+        cUp.includes('ICT_RING') || cUp.includes('RING_SQUAD') || cUp.includes('ICT-DMS-RING');
+      return pDir === opposingDir && !isRingPend;
+    });
+    if (opposingPending) {
+      const ordLabel = String(opposingPending.orderType || opposingPending.type || opposingDir).toUpperCase();
+      return {
+        blocked: true,
+        opposingTeam: 'Tim OCO',
+        reason: `Cross-Tim Netting: Ditahan karena Tim OCO memiliki pending OCO ${ordLabel} (${opposingDir}) aktif (Anti-Hedge)`,
+      };
+    }
+    return { blocked: false, opposingTeam: '', reason: '' };
+  };
+
+  const crossTeamNettingForProposal =
+    proposalDirection === 'BUY' || proposalDirection === 'SELL'
+      ? evaluateCrossTeamNettingForIctDir(proposalDirection)
+      : bias === 'BUY' || bias === 'SELL'
+        ? evaluateCrossTeamNettingForIctDir(bias)
+        : { blocked: false, opposingTeam: '', reason: '' };
+  const crossTeamNettingBlockedIct = Boolean(crossTeamNettingForProposal.blocked);
+
+  // 5. Mandatory Exclusive AI Indicator Pre-Entry VETO Check (termasuk Fail-Closed Meja 7, Safety Floor RR 1.2x, Momentum Exhaustion & Timing Retrace khusus entry baru Tim ICT)
   const effectiveSessionAtrSafe = !effectiveGuardMeta.hardVolatilityVeto && !ctx.isWeekendWita;
   const aiGate = evaluateAiIndicatorVetoForRing({
     proposalDirection,
@@ -3807,7 +4418,7 @@ export async function evaluateAndRunRingSquad(
     buyCautionMode: ctx.buyCautionMode,
     sellCautionMode: ctx.sellCautionMode,
     sessionAtrSafe: effectiveSessionAtrSafe,
-    oteInZone: ict.ote.inZone,
+    oteInZone: ict.ote.inZone || expansionOverrideOteActive,
     oteRetracementPct: ict.ote.retracementPct,
     retraceTimingBlocked: awaitingPullbackRetrace,
     retraceTimingReason,
@@ -3815,15 +4426,34 @@ export async function evaluateAndRunRingSquad(
     strongBreakoutNote,
     strongProposalConfluence,
     isWeekendWita: ctx.isWeekendWita,
+    meja7FailClosed: Boolean(ctx.meja7FailClosed),
+    meja7FailClosedReason: ctx.meja7FailClosedReason,
+    htfContext: ctx.htfContext ?? null,
+    crossTeamNetting:
+      proposalDirection === 'BUY' || proposalDirection === 'SELL'
+        ? crossTeamNettingForProposal
+        : null,
     nowIso,
   });
 
+  const htfMonthlyBlockedIct = Boolean(
+    ctx.htfContext &&
+      ctx.htfContext.monthlyBias !== 'CHOPPY' &&
+      ctx.htfContext.monthlyAdx > 30 &&
+      ((bias === 'BUY' && !ctx.htfContext.allowsLongs) ||
+        (bias === 'SELL' && !ctx.htfContext.allowsShorts))
+  );
+
   // 5A. Real-Time AI Auditor (Meja 7) Entry Approval Khusus Tim ICT (Tersinkronisasi dengan Audit Gemini, 100% Independen dari Lock Tim OCO)
   const ictAuditorApproved =
+    !ctx.meja7FailClosed &&
+    !htfMonthlyBlockedIct &&
+    !crossTeamNettingBlockedIct &&
     !ictSessionLocked &&
     !ctx.isWeekendWita &&
     !momentumExhaustion.blocksCurrentProposal &&
     !awaitingPullbackRetrace &&
+    !dynamicRiskPlan.rrSafetyFloorBlocked &&
     proposalReady &&
     aiGate.verdict === 'APPROVED' &&
     dynamicRiskPlan.slValidationStatus !== 'REJECTED_MAX_ATR';
@@ -3845,29 +4475,41 @@ export async function evaluateAndRunRingSquad(
       : 'NONE',
     macroMicroMode: ictAlignmentMode,
     scoreLabel: `Konfluensi ${effectiveConfluenceScore}/${minRequiredScore} (M15 ADX ${safeAdxM15.toFixed(1)} · D ${diDiffM15.toFixed(1)} · OTE ${retracePct.toFixed(0)}%)`,
-    reason: ictSessionLocked
-      ? 'Target/Limit Sesi Tim ICT tercapai (Stay Awake aktif).'
-      : state.activeTrade
-        ? `Posisi aktif Tim ICT (${state.activeTrade.direction}) sedang dikelola SL+/BE/RR 1:2.`
-        : momentumExhaustion.blocksCurrentProposal
-          ? `MOMENTUM_EXHAUSTED (${momentumExhaustion.exhaustedDirection}): tahan kejar arah jenuh; arah berlawanan valid tetap diizinkan.`
-          : awaitingPullbackRetrace
-            ? retraceTimingReason
-            : ictAuditorApproved
-              ? `DISETUJUI REAL-TIME ${proposalDirection} (${ictAlignmentMode}) · ${aiGate.headline}`
-              : aiGate.verdict === 'VETOED'
-                ? aiGate.reasons[0] || aiGate.headline
-                : bias === 'NEUTRAL'
-                  ? biasReason
-                  : !hasEntryTrigger
-                    ? `Bias aktif ${bias} (${ictAlignmentMode}) · menunggu trigger bersih Sweep+MSS / OB Retest / FVG Tap M15.`
-                    : effectiveConfluenceScore < minRequiredScore
-                      ? `Konfluensi M15 ${effectiveConfluenceScore}/${minRequiredScore} (${ictAlignmentMode}) belum mencapai ambang.`
-                      : aiGate.headline,
+    reason: ctx.meja7FailClosed
+      ? ctx.meja7FailClosedReason ||
+        'AI Brain Offline — Safe Mode (NO NEW ENTRY): Meja 7 menahan entry baru Tim ICT.'
+      : htfMonthlyBlockedIct && ctx.htfContext
+        ? `HTF Context Block: Tim ICT ${bias} ditahan melawan tren Monthly kuat (${ctx.htfContext.monthlyBias} ADX ${ctx.htfContext.monthlyAdx.toFixed(1)} > 30).`
+        : ictSessionLocked
+          ? 'Target/Limit Sesi Tim ICT tercapai (Stay Awake aktif).'
+          : state.activeTrade
+            ? `Posisi aktif Tim ICT (${state.activeTrade.direction}) sedang dikelola SL+/BE/RR 1:2.`
+            : crossTeamNettingBlockedIct
+              ? crossTeamNettingForProposal.reason
+              : momentumExhaustion.blocksCurrentProposal
+                ? `MOMENTUM_EXHAUSTED (${momentumExhaustion.exhaustedDirection}): tahan kejar arah jenuh; arah berlawanan valid tetap diizinkan.`
+                : awaitingPullbackRetrace
+                  ? retraceTimingReason
+                  : ictAuditorApproved
+                    ? `DISETUJUI REAL-TIME ${proposalDirection} (${ictAlignmentMode}) · ${aiGate.headline}`
+                    : aiGate.verdict === 'VETOED'
+                      ? aiGate.reasons[0] || aiGate.headline
+                      : bias === 'NEUTRAL'
+                        ? biasReason
+                        : !hasEntryTrigger
+                          ? `Bias aktif ${bias} (${ictAlignmentMode}) · menunggu trigger bersih Sweep+MSS / OB Retest / FVG Tap M15.`
+                          : effectiveConfluenceScore < minRequiredScore
+                            ? `Konfluensi M15 ${effectiveConfluenceScore}/${minRequiredScore} (${ictAlignmentMode}) belum mencapai ambang.`
+                            : aiGate.headline,
     geminiRuleNote:
       ctx.geminiAuditorSyncMeta?.directiveSummary ||
       `Sinkron M15 ADX ${adxOperator === 'LTE' ? '≤' : '≥'}${adxThresholdM15} / DI≥${diffThresholdM15.toFixed(1)} · Bebas lock OCO.`,
     isolatedFromOtherTeam: true,
+    crossTeamNettingBlocked: !state.activeTrade && crossTeamNettingBlockedIct,
+    opposingTeam:
+      !state.activeTrade && crossTeamNettingBlockedIct
+        ? ((crossTeamNettingForProposal.opposingTeam as 'Tim OCO' | 'Tim ICT Ring Squad' | '') || 'Tim OCO')
+        : '',
     checkedAt: nowIso,
   };
 
@@ -3961,6 +4603,7 @@ export async function evaluateAndRunRingSquad(
   let justExecutedNow = false;
   if (
     !ictSessionLocked &&
+    !crossTeamNettingBlockedIct &&
     !momentumExhaustion.blocksCurrentProposal &&
     !awaitingPullbackRetrace &&
     state.enabled &&

@@ -25,6 +25,7 @@ import {
   AiAuditorState,
   AllSessionAdxOperators,
   AllSessionBiasMandates,
+  AllSessionBiasPredictions,
   AllSessionOrderModes,
   AuditorDirective,
   AuditorLesson,
@@ -51,7 +52,6 @@ import {
 } from '../types/terminal';
 import { DESKS_META, DeskNumber } from './PixelOfficeRoom';
 import { JournalPanel } from './JournalPanel';
-import { TerminalLogs } from './TerminalLogs';
 import {
   AUDITOR_MODEL_OPTIONS,
   AUDITOR_PARAM_LIMITS,
@@ -72,6 +72,7 @@ import {
   formatRupiahPlain,
   formatSignedRupiah,
   getDefaultAiAuditorLearningBundle,
+  getDefaultSessionBiasPredictions,
   getGlobalSessionClock,
   getSessionTimeRangeLabel,
 } from '../utils/storage';
@@ -120,6 +121,7 @@ interface EngineDeskModalProps {
   sessionOrderModes?: AllSessionOrderModes;
   sessionAdxOperators?: AllSessionAdxOperators;
   sessionBiasMandates?: AllSessionBiasMandates;
+  sessionBiasPredictions?: AllSessionBiasPredictions;
   compoundingPlan?: CompoundingPlanConfig;
   onReanalyzeStructure?: () => void;
   isReanalyzingStructure?: boolean;
@@ -173,6 +175,7 @@ export const EngineDeskModal: React.FC<EngineDeskModalProps> = ({
   sessionOrderModes = DEFAULT_ALL_SESSION_ORDER_MODES,
   sessionAdxOperators = DEFAULT_ALL_SESSION_ADX_OPERATORS,
   sessionBiasMandates = DEFAULT_ALL_SESSION_BIAS_MANDATES,
+  sessionBiasPredictions,
   compoundingPlan = DEFAULT_COMPOUNDING_PLAN,
   onReanalyzeStructure,
   isReanalyzingStructure = false,
@@ -284,6 +287,11 @@ export const EngineDeskModal: React.FC<EngineDeskModalProps> = ({
   const activeAdxOperator: AdxOperator =
     engine.activeAdxOperator ?? resolvedAdxOperators[resolvedSession] ?? 'GTE';
   const resolvedBiasMandates = engine.sessionBiasMandates ?? sessionBiasMandates;
+  const resolvedBiasPredictions =
+    engine.sessionBiasPredictions ??
+    sessionBiasPredictions ??
+    auditorState.sessionBiasPredictions ??
+    getDefaultSessionBiasPredictions(resolvedSession);
   const activeBiasMandate: BiasMandate =
     engine.activeBiasMandate ?? resolvedBiasMandates[resolvedSession] ?? 'AUTO_6TF';
   const adxOpSym = formatAdxOperatorSymbol(activeAdxOperator);
@@ -3375,13 +3383,6 @@ export const EngineDeskModal: React.FC<EngineDeskModalProps> = ({
                   </div>
                 )}
 
-                <TerminalLogs
-                  logs={logs}
-                  isRunning={engine.isRunning}
-                  currentStepMessage={engine.isRunning ? engine.statusLabel : undefined}
-                  onClearLogs={onClearLogs}
-                  maxHeightClass="max-h-[240px]"
-                />
                 <JournalPanel
                   trades={trades}
                   onAddTrade={onAddTrade}
@@ -3559,13 +3560,33 @@ export const EngineDeskModal: React.FC<EngineDeskModalProps> = ({
                     })
                   : null;
 
+                const aiBrainOffline =
+                  dual?.failClosedActive || dual?.aiBrainStatus === 'OFFLINE_CIRCUIT_OPEN';
+                const aiBrainDegraded = !aiBrainOffline && dual?.aiBrainStatus === 'DEGRADED';
+
                 return (
-                  <div className="p-2.5 bg-[#09111f] border border-emerald-800/60 rounded font-mono tabular-nums text-[11px] space-y-2">
+                  <div
+                    className={`p-2.5 bg-[#09111f] border rounded font-mono tabular-nums text-[11px] space-y-2 ${
+                      aiBrainOffline ? 'border-rose-500/80' : 'border-emerald-800/60'
+                    }`}
+                  >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-bold text-emerald-300 uppercase">
                         Bias Aktif (Data Terbentuk) &amp; Persetujuan Entry Dual-Tim AI Auditor
                       </span>
                       <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                        <span className="px-1.5 py-0.5 font-bold border rounded-[2px] text-indigo-200 bg-indigo-950/75 border-indigo-500/60">
+                          VETO TUNGGAL: MEJA 7
+                        </span>
+                        {aiBrainOffline ? (
+                          <span className="px-1.5 py-0.5 font-bold border rounded-[2px] text-rose-100 bg-rose-950/90 border-rose-500">
+                            AI BRAIN OFFLINE · SAFE MODE (NO NEW ENTRY)
+                          </span>
+                        ) : aiBrainDegraded ? (
+                          <span className="px-1.5 py-0.5 font-bold border rounded-[2px] text-amber-100 bg-amber-950/85 border-amber-500/70">
+                            AI BRAIN DEGRADED
+                          </span>
+                        ) : null}
                         <span className={`px-1.5 py-0.5 font-bold border rounded-[2px] ${alignBadgeClass}`}>
                           {alignLabel}
                         </span>
@@ -5747,7 +5768,7 @@ export const EngineDeskModal: React.FC<EngineDeskModalProps> = ({
                     PERBANDINGAN PARAMETER 6-TF LAMA vs BARU (3 SESI WITA · 14 PARAMETER/SESI)
                   </div>
                   <div className="text-[11px] text-gray-400">
-                    6 TF ADX Bebas 0–100 &amp; Op ≥/≤ · 6 TF DI_Diff (0.5–8.0) · Sinergi Tim OCO &amp; Tim ICT · Bias hanya di sesi aktif
+                    6 TF ADX Bebas 0–100 &amp; Op &ge;/&le; &middot; 6 TF DI_Diff (0.5–8.0) &middot; Sinergi Tim OCO &amp; Tim ICT &middot; Bias aktif + Prediksi pra-sesi (Carryover &amp; News)
                   </div>
                 </div>
 
@@ -5759,9 +5780,29 @@ export const EngineDeskModal: React.FC<EngineDeskModalProps> = ({
                     const sessAdxOp = resolvedAdxOperators[sessKey] ?? 'GTE';
                     const sessOrderMode = resolvedOrderModes[sessKey] ?? 'STOP';
                     const isCurrentWita = resolvedSession === sessKey;
-                    const sessBiasMandate = isCurrentWita
-                      ? resolvedBiasMandates[sessKey] ?? 'AUTO_6TF'
-                      : 'AUTO_6TF';
+                    const predEntry = resolvedBiasPredictions[sessKey];
+                    const sessBiasMandate: BiasMandate =
+                      resolvedBiasMandates[sessKey] ?? predEntry?.mandate ?? 'AUTO_6TF';
+                    const biasDirText =
+                      sessBiasMandate === 'AUTO_6TF'
+                        ? 'AUTO 6-TF'
+                        : sessBiasMandate.replace('_ONLY', '');
+                    const biasColorClass =
+                      sessBiasMandate === 'BULLISH_ONLY'
+                        ? 'text-emerald-300'
+                        : sessBiasMandate === 'BEARISH_ONLY'
+                          ? 'text-rose-300'
+                          : sessBiasMandate === 'HOLD'
+                            ? 'text-amber-300'
+                            : 'text-cyan-300';
+                    const predBasisText = predEntry?.basisSummary?.trim() || 'Carryover & News Meja 6';
+                    const predConfPct = Math.round(Number(predEntry?.confidence ?? 58));
+                    const predTooltip = [
+                      predEntry?.rationale || 'Prediksi pra-sesi dari carryover sesi sebelumnya dan jadwal berita Forex Factory.',
+                      predEntry?.catalystLabel ? `Katalis: ${predEntry.catalystLabel}` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ');
 
                     const tfPairs: Array<{
                       tf: TopDownTimeframeKey;
@@ -5800,28 +5841,23 @@ export const EngineDeskModal: React.FC<EngineDeskModalProps> = ({
                               {getSessionTimeRangeLabel(sessKey)}
                             </div>
                           </div>
-                          <div className="text-right text-[11px] font-mono leading-tight space-y-0.5">
+                          <div className="text-right text-[11px] font-mono leading-tight space-y-0.5 min-w-0">
                             {isCurrentWita ? (
-                              <div
-                                className={`font-bold ${
-                                  sessBiasMandate === 'BULLISH_ONLY'
-                                    ? 'text-emerald-300'
-                                    : sessBiasMandate === 'BEARISH_ONLY'
-                                      ? 'text-rose-300'
-                                      : sessBiasMandate === 'HOLD'
-                                        ? 'text-amber-300'
-                                        : 'text-cyan-300'
-                                }`}
-                              >
-                                BIAS {sessBiasMandate === 'AUTO_6TF' ? 'AUTO 6-TF' : sessBiasMandate.replace('_ONLY', '')}
+                              <div className={`font-bold ${biasColorClass}`} title={predTooltip}>
+                                BIAS {biasDirText}
                               </div>
                             ) : (
-                              <div
-                                className="font-semibold text-slate-400"
-                                title="AI Indikator tidak memprediksi bias sebelum sesi dimulai; hanya ADX & DI_Diff 6-TF yang dipertahankan."
-                              >
-                                BIAS MENUNGGU SESI
-                              </div>
+                              <>
+                                <div className={`font-bold ${biasColorClass}`} title={predTooltip}>
+                                  PREDIKSI {biasDirText}
+                                </div>
+                                <div
+                                  className="text-[10px] text-slate-400 tabular-nums truncate max-w-[205px] ml-auto"
+                                  title={predTooltip}
+                                >
+                                  Basis: {predBasisText} · {predConfPct}%
+                                </div>
+                              </>
                             )}
                             <div className="text-gray-300">
                               <span className={sessOrderMode === 'LIMIT' ? 'text-amber-300 font-bold' : 'text-sky-300 font-bold'}>

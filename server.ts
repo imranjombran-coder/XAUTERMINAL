@@ -21,10 +21,12 @@ import {
 } from './src/server/externalPsychLevels.ts';
 import {
   evaluateAndRunRingSquad,
+  flushRingSquadStateNow,
   getLatestRingSquadSnapshot,
   isRingSquadBrokerDeal,
   isRingSquadBrokerPosition,
   setRingSquadEnabled,
+  type RingBrokerPosition,
 } from './src/server/ictDmsRingSquad.ts';
 import type {
   ActiveMacroMicroBiasAlignment,
@@ -32,13 +34,18 @@ import type {
   AiAuditorDualTeamApprovalSnapshot,
   AiAuditorTeamApprovalStatus,
   AiAuditorTeamEntryDecision,
+  AllSessionBiasPredictions,
   AuditorAntiDeadlockSnapshot,
+  HtfContextGuardSnapshot,
   IctDmsRingSquadSnapshot,
   RingSquadAntiDeadlockGuardSnapshot,
+  SessionBiasPredictionEntry,
+  SessionBiasPredictionSource,
 } from './src/types/terminal.ts';
 import {
   convertBrokerAmountToIdr as convertSessionDealAmountToIdr,
   evaluateTeamSessionTarget,
+  flushSessionTargetGuardNow,
   getDualSessionTargetSnapshot,
   manualUnlockTeamSession,
   reconcileSessionFromExnessLogs,
@@ -49,6 +56,15 @@ import {
   syncSessionTargetRollover,
   updateTeamSessionTargetConfig,
 } from './src/server/sessionTargetGuard.ts';
+import {
+  asyncRoute,
+  CriticalAlertDispatcher,
+  evaluateMeja7FailClosedState,
+  GeminiCircuitBreaker,
+  registerGracefulShutdown,
+  ServerRuntimeStateStore,
+  TickCoalescingQueue,
+} from './src/server/runtimeReliability.ts';
 
 dotenv.config();
 
@@ -57,6 +73,37 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const PORT = 3000;
+
+// Ensure every async Express 4 route handler automatically forwards uncaught rejections
+// to the Express JSON error middleware (closing unhandled async route gaps).
+for (const method of ['get', 'post', 'put', 'delete'] as const) {
+  const original = app[method].bind(app) as (...args: any[]) => any;
+  (app as any)[method] = (...args: any[]) => {
+    if (method === 'get' && args.length <= 1) {
+      return original(...args);
+    }
+    const wrappedArgs = args.map((arg, idx) =>
+      idx > 0 && typeof arg === 'function' && arg.length <= 3 ? asyncRoute(arg) : arg
+    );
+    return original(...wrappedArgs);
+  };
+}
+
+const geminiCircuitBreaker = new GeminiCircuitBreaker({
+  failureThreshold: 5,
+  windowMs: 60_000,
+  cooldownMs: 120_000,
+});
+const tickCoalescingQueue = new TickCoalescingQueue();
+const criticalAlertDispatcher = new CriticalAlertDispatcher(5 * 60_000);
+
+function getCurrentMeja7FailClosedStatus(nowMs: number = Date.now()) {
+  const cbSnap = geminiCircuitBreaker.getSnapshot(nowMs);
+  return {
+    circuitBreaker: cbSnap,
+    ...evaluateMeja7FailClosedState({ circuitBreaker: cbSnap }),
+  };
+}
 
 app.use(express.json({ limit: '2mb' }));
 
@@ -425,11 +472,20 @@ interface ActiveProfitRuntimeSnapshot {
   trailRegime: DynamicTrailRegime;
   effectiveTrailStepUsd: number;
   smartBeThresholdUsd: number;
+  effectiveBeLockBufferUsd?: number;
   partialTpStatus: 'IDLE' | 'READY' | 'EXECUTED_50PCT' | 'SINGLE_TICKET_001';
   partialTpTargetDistUsd: number;
   reanchorCountCycle: number;
   lastReanchorReason: string;
   beTrailGate?: PatientBeTrailGateSnapshot;
+  earlyWarningTightened?: boolean;
+  earlyWarningReason?: string;
+  reverseTrailingActive?: boolean;
+  reverseTrailingAdxGate?: number;
+  reverseTrailToken?: 'REVERSE_TRAIL_OVERRIDE' | null;
+  reverseTrailingOrderId?: string;
+  reverseTrailingOrderType?: 'BUY_STOP' | 'SELL_STOP';
+  reverseTrailingOrderPrice?: number;
 }
 
 type BeTrailAuthorityMode = 'PATIENT_HOLD' | 'BALANCED' | 'PROTECT_FAST';
@@ -597,8 +653,10 @@ interface DownTopFlipStep {
 }
 
 type ProactiveFlipScoutVerdict =
+  | 'OVERRIDE_REQUEST'
   | 'APPROVED_OVERRIDE_OCO'
   | 'APPROVED_COMMAND_OCO'
+  | 'HELD'
   | 'HELD_OPEN_POSITION'
   | 'HELD_SAME_DIRECTION'
   | 'HELD_MEETING_OR_COOLDOWN'
@@ -725,6 +783,8 @@ interface AtrVolatilitySynergySnapshot {
   activeRule: SessionAtrVolatilityRule;
   sessionRules: Record<SessionRuleProfileKey, SessionAtrVolatilityRule>;
   meja5AtrGuard?: Meja5AdaptiveAtrGuardSnapshot;
+  meja5AuthorityRole?: 'RISK_ADVISORY_ONLY';
+  vetoAuthority?: 'MEJA_7_AI_INDICATOR';
   syncedAt: string;
 }
 
@@ -744,7 +804,8 @@ interface FlipVetoAssessment {
     | 'EXTREME_ATR_SPIKE'
     | 'DEAD_MARKET_ATR'
     | 'COUNTER_STRONG_ADX_EXPANSION'
-    | 'SESSION_WHIPSAW_RISK';
+    | 'SESSION_WHIPSAW_RISK'
+    | 'HTF_MONTHLY_BLOCK';
   pillars: FlipVetoPillarBreakdown;
   reasons: string[];
   shortHeadline: string;
@@ -778,6 +839,7 @@ interface ProactiveFlipScoutSnapshot {
   targetBias: EffectiveDirectionalBias;
   topDownBiasBeforeOverride: EffectiveDirectionalBias;
   overridesTopDown6Tf: boolean;
+  overrideGateQualified?: boolean;
   auditorVerdict: ProactiveFlipScoutVerdict;
   auditorReason: string;
   triggerEvidence: string;
@@ -1171,7 +1233,7 @@ const DEFAULT_TEAM_DESK_PARAMS: TeamDeskParameters = {
     stopLegMult: 1.0,
     swingSnapEnabled: true,
     wickBufferUsd: 0.3,
-    reanchorThresholdUsd: 0.65,
+    reanchorThresholdUsd: 1.5,
     structureAnchorPriority: 'ZONE_FIRST',
     structureZoneBufferUsd: 0.2,
     requireStructureConfluence: false,
@@ -1180,7 +1242,7 @@ const DEFAULT_TEAM_DESK_PARAMS: TeamDeskParameters = {
   meja2Buy: {
     slScaleMult: 1.0,
     stepTrailUsd: 1.5,
-    beLockBufferUsd: 0.0,
+    beLockBufferUsd: 0.6,
     beTriggerAtrMult: 0.45,
     trailLockFactor: 0.4,
     cutLossDelaySec: 180,
@@ -1190,15 +1252,15 @@ const DEFAULT_TEAM_DESK_PARAMS: TeamDeskParameters = {
     dynamicAdxTrailEnabled: true,
     expansionTrailMult: 1.45,
     exhaustionTrailMult: 0.55,
-    minBeHoldSec: 90,
+    minBeHoldSec: 240,
     beHoldMinAdx: 24.0,
     beHoldMinDiDiff: 4.0,
     beTrailAuthorityMode: 'PATIENT_HOLD',
   },
   meja3Sell: {
-    slScaleMult: 1.0,
+    slScaleMult: 0.75,
     stepTrailUsd: 1.5,
-    beLockBufferUsd: 0.0,
+    beLockBufferUsd: 0.8,
     beTriggerAtrMult: 0.45,
     trailLockFactor: 0.4,
     cutLossDelaySec: 180,
@@ -1208,14 +1270,14 @@ const DEFAULT_TEAM_DESK_PARAMS: TeamDeskParameters = {
     dynamicAdxTrailEnabled: true,
     expansionTrailMult: 1.45,
     exhaustionTrailMult: 0.55,
-    minBeHoldSec: 90,
+    minBeHoldSec: 180,
     beHoldMinAdx: 24.0,
     beHoldMinDiDiff: 4.0,
     beTrailAuthorityMode: 'PATIENT_HOLD',
   },
   meja4Flip: {
     flipEnabled: true,
-    minReversalScore: 56,
+    minReversalScore: 60,
     flipSlScaleMult: 1.0,
     maxConsecutiveFlips: 2,
   },
@@ -1304,6 +1366,7 @@ interface AuditorDirectiveState {
   orderModes?: AllSessionOrderModes;
   adxOperators?: AllSessionAdxOperators;
   biasMandates?: AllSessionBiasMandates;
+  sessionBiasPredictions?: AllSessionBiasPredictions;
   mistakeAnalysis?: string;
   learnedRule?: string;
   prevAdjustmentVerdict?: AuditorAdjustmentVerdict;
@@ -1314,14 +1377,14 @@ interface AuditorDirectiveState {
 const DEFAULT_SL_RISK_DIRECTIVES: SlRiskDirectivesMap = {
   meja2Buy: {
     slMinusDirective: 'SL- adaptif M1 x1.00 ($2.50–$9.00/oz) · cut-loss otomatis 180s bila minus.',
-    slBeDirective: 'Smart BE aktif di 0.45x ATR M1 (+buffer $0.00) setelah Gerbang Sabar 90s.',
-    slPlusDirective: 'Trailing SL+ Step $1.50 (kunci 40%) · longgar saat ekspansi, rapat saat jenuh.',
+    slBeDirective: 'Smart BE aktif di 0.45x ATR M1 (+buffer dinamis $0.60..$1.20) setelah Gerbang Sabar 240s.',
+    slPlusDirective: 'Trailing SL+ Step $1.50 (×1.45 saat ADX>25 EXPANSION · kunci 40%) · rapat saat jenuh.',
     rationale: 'Baseline awal Meja 2 BUY menunggu sampel data profit & loss terbaru.',
   },
   meja3Sell: {
     slMinusDirective: 'SL- adaptif M1 x1.00 ($2.50–$9.00/oz) · cut-loss otomatis 180s bila minus.',
-    slBeDirective: 'Smart BE aktif di 0.45x ATR M1 (+buffer $0.00) setelah Gerbang Sabar 90s.',
-    slPlusDirective: 'Trailing SL+ Step $1.50 (kunci 40%) · longgar saat ekspansi, rapat saat jenuh.',
+    slBeDirective: 'Smart BE aktif di 0.45x ATR M1 (+buffer dinamis $0.60..$1.20) setelah Gerbang Sabar 240s.',
+    slPlusDirective: 'Trailing SL+ Step $1.50 (×1.45 saat ADX>25 EXPANSION · kunci 40%) · rapat saat jenuh.',
     rationale: 'Baseline awal Meja 3 SELL menunggu sampel data profit & loss terbaru.',
   },
 };
@@ -1366,6 +1429,41 @@ let latestSyncedBiasMandates: AllSessionBiasMandates = {
   ...DEFAULT_SESSION_BIAS_MANDATES,
 };
 
+let latestSyncedBiasPredictions: AllSessionBiasPredictions = {
+  Asia: {
+    mandate: 'AUTO_6TF',
+    source: 'DEFAULT',
+    basisSummary: 'Menunggu data berita & sesi',
+    rationale: 'Menunggu sinkronisasi carryover sesi sebelumnya dan berita Forex Factory.',
+    catalystLabel: null,
+    confidence: 50,
+    isPreSessionPrediction: true,
+    updatedAt: '',
+  },
+  London: {
+    mandate: 'AUTO_6TF',
+    source: 'DEFAULT',
+    basisSummary: 'Menunggu data berita & sesi',
+    rationale: 'Menunggu sinkronisasi carryover sesi sebelumnya dan berita Forex Factory.',
+    catalystLabel: null,
+    confidence: 50,
+    isPreSessionPrediction: true,
+    updatedAt: '',
+  },
+  NewYork: {
+    mandate: 'AUTO_6TF',
+    source: 'DEFAULT',
+    basisSummary: 'Menunggu data berita & sesi',
+    rationale: 'Menunggu sinkronisasi carryover sesi sebelumnya dan berita Forex Factory.',
+    catalystLabel: null,
+    confidence: 50,
+    isPreSessionPrediction: true,
+    updatedAt: '',
+  },
+};
+
+let lastTrackedActiveSessionForBias: TradingSessionKey | null = null;
+
 let latestSyncedTeamDeskParams: TeamDeskParameters = JSON.parse(
   JSON.stringify(DEFAULT_TEAM_DESK_PARAMS)
 );
@@ -1382,6 +1480,54 @@ let latestSyncedAuditorCooldownUntil = 0;
 let latestSyncedUpdatedAt = 0;
 let auditorLessonMemory: AuditorLessonRecord[] = [];
 let latestCrossDeskLearning: CrossDeskLearningProfile | null = null;
+const FIVE_DAY_HISTORY_WINDOW_MS = 5 * 24 * 60 * 60 * 1000;
+
+interface FiveDaySessionTradeSample {
+  uid: string;
+  closedAtMs: number;
+  date: string;
+  session: TradingSessionKey;
+  direction: 'BUY' | 'SELL';
+  status: 'WIN' | 'LOSS' | 'BE';
+  pnlIdr: number;
+  engine: 'OCO' | 'FLIP';
+  entry: number;
+}
+
+interface FiveDayDirectionStats {
+  total: number;
+  wins: number;
+  losses: number;
+  be: number;
+  winRatePct: number;
+  netPnlIdr: number;
+}
+
+interface FiveDaySessionStats {
+  session: TradingSessionKey;
+  total: number;
+  wins: number;
+  losses: number;
+  be: number;
+  winRatePct: number;
+  netPnlIdr: number;
+  profitFactor: number;
+  buy: FiveDayDirectionStats;
+  sell: FiveDayDirectionStats;
+  dominantDirection: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  sessionBiasEdgeScore: number;
+  summary: string;
+}
+
+interface FiveDaySessionBiasProfile {
+  windowDays: number;
+  cutoffIso: string;
+  totalTrades: number;
+  bySession: Record<TradingSessionKey, FiveDaySessionStats>;
+  updatedAt: string;
+}
+
+let recentClosedTrades5d: FiveDaySessionTradeSample[] = [];
 
 function isValidTeamDeskIdServer(raw: unknown): raw is TeamDeskId {
   return (
@@ -1457,8 +1603,8 @@ function sanitizeServerTeamDeskParams(
       reanchorThresholdUsd: clampServerNumber(
         m1.reanchorThresholdUsd,
         fallback.meja1Oco.reanchorThresholdUsd,
-        0.4,
         1.5,
+        3.0,
         2
       ),
       structureAnchorPriority: normStructurePriority(
@@ -1491,7 +1637,7 @@ function sanitizeServerTeamDeskParams(
         m2.beLockBufferUsd,
         fallback.meja2Buy.beLockBufferUsd,
         0.0,
-        0.8,
+        1.2,
         2
       ),
       beTriggerAtrMult: clampServerNumber(
@@ -1558,7 +1704,7 @@ function sanitizeServerTeamDeskParams(
         m3.beLockBufferUsd,
         fallback.meja3Sell.beLockBufferUsd,
         0.0,
-        0.8,
+        1.2,
         2
       ),
       beTriggerAtrMult: clampServerNumber(
@@ -2305,18 +2451,102 @@ function sanitizeServerAllSessionBiasMandates(
 }
 
 /**
- * Larangan mutlak prediksi bias sebelum sesi dimulai:
- * Hanya sesi yang sedang aktif saat ini yang boleh memegang mandat bias live;
- * sesi lain yang belum mulai / telah selesai WAJIB berstatus 'AUTO_6TF'.
+ * Pertahankan mandat bias & prediksi pra-sesi di seluruh 3 sesi (Asia, London, NewYork)
+ * tanpa menghapus prediksi sesi yang belum dimulai.
  */
 function enforceServerActiveSessionBiasMandates(
   mandates: AllSessionBiasMandates,
-  activeSession: TradingSessionKey
+  _activeSession: TradingSessionKey
 ): AllSessionBiasMandates {
+  return sanitizeServerAllSessionBiasMandates(mandates);
+}
+
+function sanitizeServerBiasPredictionSource(
+  raw: unknown,
+  fallback: SessionBiasPredictionSource = 'DEFAULT'
+): SessionBiasPredictionSource {
+  const s = String(raw || '').trim().toUpperCase();
+  if (
+    s === 'AI_AUDITOR' ||
+    s === 'NEWS_AND_CARRYOVER' ||
+    s === 'LIVE_ACTIVE' ||
+    s === 'ANTI_DEADLOCK' ||
+    s === 'DEFAULT'
+  ) {
+    return s;
+  }
+  return fallback;
+}
+
+function createDefaultServerBiasPredictions(
+  activeSession: TradingSessionKey = 'Asia'
+): AllSessionBiasPredictions {
+  const mk = (sess: TradingSessionKey): SessionBiasPredictionEntry => ({
+    mandate: 'AUTO_6TF',
+    source: 'DEFAULT',
+    basisSummary: sess !== activeSession ? 'Menunggu data berita & sesi' : 'Evaluasi live 6-TF',
+    rationale:
+      sess !== activeSession
+        ? 'Menunggu sinkronisasi carryover sesi sebelumnya dan berita Forex Factory.'
+        : 'Mengikuti momentum live 6-TF sesi berjalan.',
+    catalystLabel: null,
+    confidence: 50,
+    isPreSessionPrediction: sess !== activeSession,
+    updatedAt: '',
+  });
   return {
-    Asia: activeSession === 'Asia' ? sanitizeServerBiasMandate(mandates.Asia, 'AUTO_6TF') : 'AUTO_6TF',
-    London: activeSession === 'London' ? sanitizeServerBiasMandate(mandates.London, 'AUTO_6TF') : 'AUTO_6TF',
-    NewYork: activeSession === 'NewYork' ? sanitizeServerBiasMandate(mandates.NewYork, 'AUTO_6TF') : 'AUTO_6TF',
+    Asia: mk('Asia'),
+    London: mk('London'),
+    NewYork: mk('NewYork'),
+  };
+}
+
+function sanitizeServerAllSessionBiasPredictions(
+  raw: unknown,
+  fallback?: AllSessionBiasPredictions,
+  activeSession: TradingSessionKey = 'Asia'
+): AllSessionBiasPredictions {
+  const base = fallback ?? createDefaultServerBiasPredictions(activeSession);
+  const src = (raw && typeof raw === 'object' ? raw : {}) as Partial<
+    Record<TradingSessionKey | 'NY', unknown>
+  >;
+  const normOne = (
+    itemRaw: unknown,
+    fb: SessionBiasPredictionEntry,
+    sessKey: TradingSessionKey
+  ): SessionBiasPredictionEntry => {
+    const obj = (itemRaw && typeof itemRaw === 'object' ? itemRaw : {}) as Record<string, unknown>;
+    const conf = Number(obj.confidence);
+    return {
+      mandate: sanitizeServerBiasMandate(obj.mandate, fb.mandate),
+      source: sanitizeServerBiasPredictionSource(obj.source, fb.source),
+      basisSummary:
+        typeof obj.basisSummary === 'string' && obj.basisSummary.trim()
+          ? obj.basisSummary.trim().slice(0, 64)
+          : fb.basisSummary,
+      rationale:
+        typeof obj.rationale === 'string' && obj.rationale.trim()
+          ? obj.rationale.trim().slice(0, 220)
+          : fb.rationale,
+      catalystLabel:
+        typeof obj.catalystLabel === 'string' && obj.catalystLabel.trim()
+          ? obj.catalystLabel.trim().slice(0, 96)
+          : null,
+      confidence: Number.isFinite(conf) ? Math.max(0, Math.min(100, Math.round(conf))) : fb.confidence,
+      isPreSessionPrediction:
+        typeof obj.isPreSessionPrediction === 'boolean'
+          ? obj.isPreSessionPrediction
+          : sessKey !== activeSession,
+      updatedAt:
+        typeof obj.updatedAt === 'string' && obj.updatedAt.trim()
+          ? obj.updatedAt.trim().slice(0, 64)
+          : fb.updatedAt,
+    };
+  };
+  return {
+    Asia: normOne(src.Asia, base.Asia, 'Asia'),
+    London: normOne(src.London, base.London, 'London'),
+    NewYork: normOne(src.NewYork ?? src.NY, base.NewYork, 'NewYork'),
   };
 }
 
@@ -2326,6 +2556,21 @@ function areSessionBiasMandatesEqual(
 ): boolean {
   if (!a || !b) return false;
   return a.Asia === b.Asia && a.London === b.London && a.NewYork === b.NewYork;
+}
+
+function areSessionBiasPredictionsEqual(
+  a?: AllSessionBiasPredictions | null,
+  b?: AllSessionBiasPredictions | null
+): boolean {
+  if (!a || !b) return false;
+  const keys: TradingSessionKey[] = ['Asia', 'London', 'NewYork'];
+  return keys.every(
+    (k) =>
+      a[k]?.mandate === b[k]?.mandate &&
+      a[k]?.source === b[k]?.source &&
+      a[k]?.basisSummary === b[k]?.basisSummary &&
+      a[k]?.isPreSessionPrediction === b[k]?.isPreSessionPrediction
+  );
 }
 
 function areSessionOcoParamsEqual(a?: AllSessionOcoParams | null, b?: AllSessionOcoParams | null): boolean {
@@ -3267,6 +3512,8 @@ function computeServerAdaptiveLotAudit(params: {
     sideCautionMode?: DeskCautionMode;
     biasAlignmentStatus?: 'ALIGNED' | 'CONFLICT' | 'HOLD';
     marketStructure?: MarketStructureSnapshot;
+    htfLotSizeModifier?: number;
+    htfContextLabel?: string;
   };
 }): AdaptiveLotAuditSnapshot {
   const plan = sanitizeServerCompoundingPlan(params.plan);
@@ -3354,11 +3601,22 @@ function computeServerAdaptiveLotAudit(params: {
   const safetyMaxLot = Math.max(0.01, Number(safetyMaxLotRaw.toFixed(2)));
 
   const boostedLotRaw = Math.floor(adaptiveBaseLot * aiLotMultiplier * 100 + 1e-9) / 100;
-  const finalLot = Math.max(
+  const preHtfFinalLot = Math.max(
     0.01,
     Number(Math.min(100, safetyMaxLot, Math.max(0.01, boostedLotRaw)).toFixed(2))
   );
-  const riskCapApplied = finalLot < boostedLotRaw;
+  const rawHtfLotMod = aiCtx?.htfLotSizeModifier;
+  const effectiveHtfLotMod =
+    typeof rawHtfLotMod === 'number' && Number.isFinite(rawHtfLotMod)
+      ? Math.max(0, Math.min(1, Number(rawHtfLotMod.toFixed(2))))
+      : 1.0;
+  const finalLot =
+    effectiveHtfLotMod <= 0
+      ? 0
+      : effectiveHtfLotMod < 1
+        ? Math.max(0.01, Number((Math.floor(preHtfFinalLot * effectiveHtfLotMod * 100 + 1e-9) / 100).toFixed(2)))
+        : preHtfFinalLot;
+  const riskCapApplied = preHtfFinalLot < boostedLotRaw;
 
   const estimatedRiskUsd = Number((finalLot * 100 * safeSl).toFixed(2));
   const estimatedRiskIdr = Math.round(estimatedRiskUsd * safeRate);
@@ -3377,9 +3635,18 @@ function computeServerAdaptiveLotAudit(params: {
     );
   }
   if (riskCapApplied) {
-    reasonParts.push(`Plafon Margin Aman ${safetyRiskCeilingPct.toFixed(0)}% -> ${finalLot.toFixed(2)}`);
+    reasonParts.push(`Plafon Margin Aman ${safetyRiskCeilingPct.toFixed(0)}% -> ${preHtfFinalLot.toFixed(2)}`);
   } else if (flexibleAPlusRiskCapUsed) {
     reasonParts.push(`Boost A+ Aktif (Plafon ${safetyRiskCeilingPct.toFixed(0)}%)`);
+  }
+  if (effectiveHtfLotMod <= 0) {
+    reasonParts.push(
+      `HTF Context Block (Modulator 0.00x${aiCtx?.htfContextLabel ? ` · ${aiCtx.htfContextLabel}` : ''}) -> 0.00 lot`
+    );
+  } else if (effectiveHtfLotMod < 1) {
+    reasonParts.push(
+      `HTF Context Modulator ${effectiveHtfLotMod.toFixed(2)}x${aiCtx?.htfContextLabel ? ` (${aiCtx.htfContextLabel})` : ''} -> ${finalLot.toFixed(2)} lot`
+    );
   }
   reasonParts.push(`${aiAuditorVerdict} -> ${finalLot.toFixed(2)} lot`);
 
@@ -3500,6 +3767,7 @@ interface PersistedAuditorSharedState {
   sessionOrderModes?: AllSessionOrderModes;
   sessionAdxOperators?: AllSessionAdxOperators;
   sessionBiasMandates?: AllSessionBiasMandates;
+  sessionBiasPredictions?: AllSessionBiasPredictions;
   teamDeskParams?: TeamDeskParameters;
   deskDirectives?: DeskDirectivesMap;
   slRiskDirectives?: SlRiskDirectivesMap;
@@ -3515,6 +3783,274 @@ interface PersistedAuditorSharedState {
   lessons: AuditorLessonRecord[];
   activePendingConfigsByAccount?: Record<string, ActivePendingOrderConfig>;
   crossDeskLearning?: CrossDeskLearningProfile | null;
+  recentClosedTrades5d?: FiveDaySessionTradeSample[];
+}
+
+function parseFiveDayTradeTimestampMs(t: any, fallbackMs = 0): number {
+  const numCandidates = [t?.closedAtMs, t?.triggeredAtMs];
+  for (const nc of numCandidates) {
+    if (typeof nc === 'number' && Number.isFinite(nc) && nc > 1_000_000_000_000) {
+      return nc;
+    }
+  }
+  const strCandidates = [t?.closedAt, t?.triggeredAt, t?.date];
+  for (const raw of strCandidates) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const str = raw.trim();
+    if (/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(:\d{2})?$/.test(str)) {
+      const normalized = `${str.replace(/\s+/, 'T')}${str.length <= 16 ? ':00' : ''}Z`;
+      const parsed = Date.parse(normalized);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+    const parsed = Date.parse(str);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return fallbackMs;
+}
+
+function pruneFiveDayTrades(nowMs: number = Date.now()): void {
+  const cutoffMs = nowMs - FIVE_DAY_HISTORY_WINDOW_MS;
+  recentClosedTrades5d = recentClosedTrades5d
+    .filter((item) => item && Number.isFinite(item.closedAtMs) && item.closedAtMs >= cutoffMs)
+    .sort((a, b) => b.closedAtMs - a.closedAtMs)
+    .slice(0, 350);
+}
+
+function ingestTradesIntoFiveDayHistory(
+  rawTrades: any[],
+  nowMs: number = Date.now(),
+  fallbackToNow = false
+): { changed: boolean; total5d: number } {
+  if (!Array.isArray(rawTrades) || rawTrades.length === 0) {
+    const beforeLen = recentClosedTrades5d.length;
+    pruneFiveDayTrades(nowMs);
+    return { changed: recentClosedTrades5d.length !== beforeLen, total5d: recentClosedTrades5d.length };
+  }
+  const cutoffMs = nowMs - FIVE_DAY_HISTORY_WINDOW_MS;
+  const maxFutureMs = nowMs + 12 * 60 * 60 * 1000;
+  const map = new Map<string, FiveDaySessionTradeSample>();
+  for (const existing of recentClosedTrades5d) {
+    if (existing && existing.closedAtMs >= cutoffMs) {
+      map.set(existing.uid, existing);
+    }
+  }
+
+  let changed = false;
+  for (const t of rawTrades) {
+    const statusRaw = String(t?.status || '').trim().toUpperCase();
+    if (statusRaw !== 'WIN' && statusRaw !== 'LOSS' && statusRaw !== 'BE') continue;
+    const closedAtMs = parseFiveDayTradeTimestampMs(t, fallbackToNow ? nowMs : 0);
+    if (!Number.isFinite(closedAtMs) || closedAtMs < cutoffMs || closedAtMs > maxFutureMs) continue;
+
+    const direction: 'BUY' | 'SELL' =
+      String(t?.direction || '').trim().toUpperCase() === 'SELL' ? 'SELL' : 'BUY';
+    const pnlIdr = Math.round(Number(t?.pnlIdr || 0));
+    const entry = Number(Number(t?.entry || 0).toFixed(2));
+    const dateStr =
+      typeof t?.date === 'string' && t.date.trim()
+        ? t.date.trim()
+        : new Date(closedAtMs).toISOString().replace('T', ' ').slice(0, 16);
+    const session = getWitaTradingSession(new Date(closedAtMs));
+    const engine = classifyTradeEngineSource(t);
+    const rawKey = String(t?.positionId || t?.id || '').trim();
+    const uid = rawKey
+      ? rawKey
+      : `${Math.round(closedAtMs / 60000)}|${direction}|${entry}|${pnlIdr}`;
+
+    const sample: FiveDaySessionTradeSample = {
+      uid,
+      closedAtMs,
+      date: dateStr,
+      session,
+      direction,
+      status: statusRaw as 'WIN' | 'LOSS' | 'BE',
+      pnlIdr,
+      engine,
+      entry,
+    };
+
+    const prev = map.get(uid);
+    if (
+      !prev ||
+      prev.pnlIdr !== sample.pnlIdr ||
+      prev.status !== sample.status ||
+      prev.closedAtMs !== sample.closedAtMs
+    ) {
+      map.set(uid, sample);
+      changed = true;
+    }
+  }
+
+  recentClosedTrades5d = Array.from(map.values())
+    .filter((item) => item.closedAtMs >= cutoffMs)
+    .sort((a, b) => b.closedAtMs - a.closedAtMs)
+    .slice(0, 350);
+
+  return { changed, total5d: recentClosedTrades5d.length };
+}
+
+function computeFiveDaySessionHistoryProfile(
+  nowMs: number = Date.now()
+): FiveDaySessionBiasProfile {
+  pruneFiveDayTrades(nowMs);
+  const cutoffMs = nowMs - FIVE_DAY_HISTORY_WINDOW_MS;
+
+  const emptyDir = (): FiveDayDirectionStats => ({
+    total: 0,
+    wins: 0,
+    losses: 0,
+    be: 0,
+    winRatePct: 0,
+    netPnlIdr: 0,
+  });
+
+  const buckets: Record<
+    TradingSessionKey,
+    {
+      total: number;
+      wins: number;
+      losses: number;
+      be: number;
+      netPnlIdr: number;
+      grossWinIdr: number;
+      grossLossIdr: number;
+      buy: FiveDayDirectionStats;
+      sell: FiveDayDirectionStats;
+    }
+  > = {
+    Asia: {
+      total: 0,
+      wins: 0,
+      losses: 0,
+      be: 0,
+      netPnlIdr: 0,
+      grossWinIdr: 0,
+      grossLossIdr: 0,
+      buy: emptyDir(),
+      sell: emptyDir(),
+    },
+    London: {
+      total: 0,
+      wins: 0,
+      losses: 0,
+      be: 0,
+      netPnlIdr: 0,
+      grossWinIdr: 0,
+      grossLossIdr: 0,
+      buy: emptyDir(),
+      sell: emptyDir(),
+    },
+    NewYork: {
+      total: 0,
+      wins: 0,
+      losses: 0,
+      be: 0,
+      netPnlIdr: 0,
+      grossWinIdr: 0,
+      grossLossIdr: 0,
+      buy: emptyDir(),
+      sell: emptyDir(),
+    },
+  };
+
+  for (const item of recentClosedTrades5d) {
+    const b = buckets[item.session];
+    if (!b) continue;
+    b.total += 1;
+    b.netPnlIdr += item.pnlIdr;
+    if (item.pnlIdr > 0) b.grossWinIdr += item.pnlIdr;
+    else if (item.pnlIdr < 0) b.grossLossIdr += Math.abs(item.pnlIdr);
+
+    const side = item.direction === 'SELL' ? b.sell : b.buy;
+    side.total += 1;
+    side.netPnlIdr += item.pnlIdr;
+
+    if (item.status === 'WIN') {
+      b.wins += 1;
+      side.wins += 1;
+    } else if (item.status === 'LOSS') {
+      b.losses += 1;
+      side.losses += 1;
+    } else {
+      b.be += 1;
+      side.be += 1;
+    }
+  }
+
+  const bySession = {} as Record<TradingSessionKey, FiveDaySessionStats>;
+  (['Asia', 'London', 'NewYork'] as TradingSessionKey[]).forEach((sess) => {
+    const b = buckets[sess];
+    b.buy.winRatePct = b.buy.total > 0 ? Math.round((b.buy.wins / b.buy.total) * 100) : 0;
+    b.sell.winRatePct = b.sell.total > 0 ? Math.round((b.sell.wins / b.sell.total) * 100) : 0;
+    const winRatePct = b.total > 0 ? Math.round((b.wins / b.total) * 100) : 0;
+    const profitFactor =
+      b.grossLossIdr > 0
+        ? Number((b.grossWinIdr / b.grossLossIdr).toFixed(2))
+        : b.grossWinIdr > 0
+          ? 9.99
+          : 0;
+
+    let dominantDirection: 'BULLISH' | 'BEARISH' | 'NEUTRAL' = 'NEUTRAL';
+    let sessionBiasEdgeScore = 0;
+
+    if (b.total > 0) {
+      const buyEdge =
+        (b.buy.netPnlIdr > 0 ? 12 : b.buy.netPnlIdr < 0 ? -10 : 0) +
+        (b.buy.total >= 2 && b.buy.winRatePct >= 60 ? 10 : b.buy.total >= 2 && b.buy.winRatePct <= 35 ? -8 : 0) +
+        (b.buy.wins - b.buy.losses) * 3;
+      const sellEdge =
+        (b.sell.netPnlIdr > 0 ? 12 : b.sell.netPnlIdr < 0 ? -10 : 0) +
+        (b.sell.total >= 2 && b.sell.winRatePct >= 60 ? 10 : b.sell.total >= 2 && b.sell.winRatePct <= 35 ? -8 : 0) +
+        (b.sell.wins - b.sell.losses) * 3;
+
+      const netDirectionalScore = Math.max(-35, Math.min(35, Math.round(buyEdge - sellEdge)));
+      const clearBuyDominance =
+        netDirectionalScore >= 12 &&
+        (b.buy.netPnlIdr > b.sell.netPnlIdr || b.buy.winRatePct >= b.sell.winRatePct + 20) &&
+        (b.buy.netPnlIdr > 0 || b.buy.wins >= 2);
+      const clearSellDominance =
+        netDirectionalScore <= -12 &&
+        (b.sell.netPnlIdr > b.buy.netPnlIdr || b.sell.winRatePct >= b.buy.winRatePct + 20) &&
+        (b.sell.netPnlIdr > 0 || b.sell.wins >= 2);
+
+      if (clearBuyDominance) {
+        dominantDirection = 'BULLISH';
+        sessionBiasEdgeScore = Math.max(12, netDirectionalScore);
+      } else if (clearSellDominance) {
+        dominantDirection = 'BEARISH';
+        sessionBiasEdgeScore = Math.min(-12, netDirectionalScore);
+      }
+    }
+
+    const summary =
+      b.total === 0
+        ? `5H ${sess}: belum ada sampel`
+        : `5H ${sess}: ${b.wins}W/${b.losses}L (WR ${winRatePct}%, PF ${profitFactor}) | BUY ${b.buy.wins}W/${b.buy.losses}L vs SELL ${b.sell.wins}W/${b.sell.losses}L -> ${dominantDirection}`;
+
+    bySession[sess] = {
+      session: sess,
+      total: b.total,
+      wins: b.wins,
+      losses: b.losses,
+      be: b.be,
+      winRatePct,
+      netPnlIdr: b.netPnlIdr,
+      profitFactor,
+      buy: b.buy,
+      sell: b.sell,
+      dominantDirection,
+      sessionBiasEdgeScore,
+      summary,
+    };
+  });
+
+  return {
+    windowDays: 5,
+    cutoffIso: new Date(cutoffMs).toISOString(),
+    totalTrades: recentClosedTrades5d.length,
+    bySession,
+    updatedAt: new Date(nowMs).toISOString(),
+  };
 }
 
 function computeCrossDeskLearningProfile(rawTrades: any[]): CrossDeskLearningProfile | null {
@@ -3793,20 +4329,20 @@ function normalizeCrossDeskLearningProfile(raw: any): CrossDeskLearningProfile |
   };
 }
 
-let persistedPendingConfigsByAccount: Record<string, ActivePendingOrderConfig> = {};
+const runtimeStateStore = new ServerRuntimeStateStore<ActivePendingOrderConfig>();
 
 function persistAccountActivePendingConfig(accountId: string, cfg: ActivePendingOrderConfig | null): void {
   const key = String(accountId || '').trim();
   if (!key) return;
   if (cfg && Object.keys(cfg.orders || {}).length > 0) {
-    persistedPendingConfigsByAccount[key] = {
+    runtimeStateStore.setPendingConfig(key, {
       ...cfg,
       sessionParams: { ...cfg.sessionParams },
       orders: { ...cfg.orders },
-    };
+    });
   } else {
-    if (!(key in persistedPendingConfigsByAccount)) return;
-    delete persistedPendingConfigsByAccount[key];
+    const removed = runtimeStateStore.setPendingConfig(key, null);
+    if (!removed) return;
   }
   savePersistedAuditorSharedState();
 }
@@ -3850,6 +4386,10 @@ function sanitizeAuditorDirectiveState(raw: unknown, now: number = Date.now()): 
     src.biasMandates && typeof src.biasMandates === 'object'
       ? sanitizeServerAllSessionBiasMandates(src.biasMandates)
       : undefined;
+  const sessionBiasPredictions =
+    src.sessionBiasPredictions && typeof src.sessionBiasPredictions === 'object'
+      ? sanitizeServerAllSessionBiasPredictions(src.sessionBiasPredictions)
+      : undefined;
   const deskDirectives =
     src.deskDirectives && typeof src.deskDirectives === 'object'
       ? sanitizeServerDeskDirectives(src.deskDirectives)
@@ -3891,6 +4431,7 @@ function sanitizeAuditorDirectiveState(raw: unknown, now: number = Date.now()): 
     orderModes,
     adxOperators,
     biasMandates,
+    sessionBiasPredictions,
     mistakeAnalysis: typeof src.mistakeAnalysis === 'string' ? src.mistakeAnalysis : undefined,
     learnedRule: typeof src.learnedRule === 'string' ? src.learnedRule : undefined,
     prevAdjustmentVerdict:
@@ -3913,6 +4454,7 @@ function savePersistedAuditorSharedState(): void {
       sessionOrderModes: latestSyncedOrderModes,
       sessionAdxOperators: latestSyncedAdxOperators,
       sessionBiasMandates: latestSyncedBiasMandates,
+      sessionBiasPredictions: latestSyncedBiasPredictions,
       teamDeskParams: latestSyncedTeamDeskParams,
       deskDirectives: latestSyncedDeskDirectives,
       slRiskDirectives: latestSyncedSlRiskDirectives,
@@ -3926,8 +4468,9 @@ function savePersistedAuditorSharedState(): void {
       auditorCooldownUntil: latestSyncedAuditorCooldownUntil,
       updatedAt: latestSyncedUpdatedAt,
       lessons: auditorLessonMemory.slice(0, 20),
-      activePendingConfigsByAccount: persistedPendingConfigsByAccount,
+      activePendingConfigsByAccount: runtimeStateStore.getAllPendingConfigsRecord(),
       crossDeskLearning: latestCrossDeskLearning,
+      recentClosedTrades5d: recentClosedTrades5d.slice(0, 350),
     };
     const tmpPath = `${AUDITOR_SHARED_STATE_FILE}.tmp`;
     fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
@@ -3954,11 +4497,24 @@ function loadPersistedAuditorSharedState(): void {
       latestSyncedAdxOperators = sanitizeServerAllSessionAdxOperators(parsed.sessionAdxOperators);
     }
     const bootSession = getWitaTradingSession(new Date(now));
+    lastTrackedActiveSessionForBias = bootSession;
     if (parsed.sessionBiasMandates) {
       latestSyncedBiasMandates = enforceServerActiveSessionBiasMandates(
         sanitizeServerAllSessionBiasMandates(parsed.sessionBiasMandates),
         bootSession
       );
+    }
+    if (parsed.sessionBiasPredictions) {
+      latestSyncedBiasPredictions = sanitizeServerAllSessionBiasPredictions(
+        parsed.sessionBiasPredictions,
+        createDefaultServerBiasPredictions(bootSession),
+        bootSession
+      );
+    } else {
+      latestSyncedBiasPredictions = createDefaultServerBiasPredictions(bootSession);
+      (['Asia', 'London', 'NewYork'] as TradingSessionKey[]).forEach((s) => {
+        latestSyncedBiasPredictions[s].mandate = latestSyncedBiasMandates[s];
+      });
     }
     if (parsed.teamDeskParams) {
       latestSyncedTeamDeskParams = sanitizeServerTeamDeskParams(parsed.teamDeskParams);
@@ -4021,6 +4577,13 @@ function loadPersistedAuditorSharedState(): void {
             bootSession
           );
         }
+        if (restoredDirective.sessionBiasPredictions) {
+          latestSyncedBiasPredictions = sanitizeServerAllSessionBiasPredictions(
+            restoredDirective.sessionBiasPredictions,
+            latestSyncedBiasPredictions,
+            bootSession
+          );
+        }
         if (restoredDirective.teamDeskParams) {
           latestSyncedTeamDeskParams = restoredDirective.teamDeskParams;
         }
@@ -4039,6 +4602,16 @@ function loadPersistedAuditorSharedState(): void {
     if (parsed.crossDeskLearning && typeof parsed.crossDeskLearning === 'object') {
       latestCrossDeskLearning = normalizeCrossDeskLearningProfile(parsed.crossDeskLearning);
     }
+    if (Array.isArray(parsed.recentClosedTrades5d)) {
+      const cutoff5d = now - FIVE_DAY_HISTORY_WINDOW_MS;
+      recentClosedTrades5d = parsed.recentClosedTrades5d
+        .filter(
+          (x): x is FiveDaySessionTradeSample =>
+            Boolean(x && typeof x === 'object' && typeof x.uid === 'string' && Number(x.closedAtMs) >= cutoff5d)
+        )
+        .sort((a, b) => b.closedAtMs - a.closedAtMs)
+        .slice(0, 350);
+    }
     if (Array.isArray(parsed.lessons)) {
       auditorLessonMemory = parsed.lessons
         .filter((x): x is AuditorLessonRecord => Boolean(x && typeof x === 'object' && typeof x.id === 'string'))
@@ -4055,7 +4628,7 @@ function loadPersistedAuditorSharedState(): void {
           restoredPendingMap[accKey] = cfgObj;
         }
       }
-      persistedPendingConfigsByAccount = restoredPendingMap;
+      runtimeStateStore.replaceAllPendingConfigs(restoredPendingMap);
     }
   } catch (err) {
     console.warn('[MEJA 7] Gagal memuat shared state dari disk:', err);
@@ -4073,6 +4646,7 @@ function resolveActiveAuditorRules(now: number = Date.now()): {
   activeAdxOperator: AdxOperator;
   sessionBiasMandates: AllSessionBiasMandates;
   activeBiasMandate: BiasMandate;
+  sessionBiasPredictions: AllSessionBiasPredictions;
   teamDeskParams: TeamDeskParameters;
   deskDirectives: DeskDirectivesMap;
   slRiskDirectives: SlRiskDirectivesMap;
@@ -4123,6 +4697,17 @@ function resolveActiveAuditorRules(now: number = Date.now()): {
       }
     }
     if (
+      activeDirective.sessionBiasPredictions &&
+      !areSessionBiasPredictionsEqual(latestSyncedBiasPredictions, activeDirective.sessionBiasPredictions)
+    ) {
+      latestSyncedBiasPredictions = sanitizeServerAllSessionBiasPredictions(
+        activeDirective.sessionBiasPredictions,
+        latestSyncedBiasPredictions,
+        getWitaTradingSession(new Date(now))
+      );
+      dirty = true;
+    }
+    if (
       activeDirective.teamDeskParams &&
       !areTeamDeskParamsEqual(latestSyncedTeamDeskParams, activeDirective.teamDeskParams)
     ) {
@@ -4157,6 +4742,35 @@ function resolveActiveAuditorRules(now: number = Date.now()): {
     dirty = true;
   }
 
+  // Keep sessionBiasPredictions synchronized with active/non-active session boundary
+  const nowIso = new Date(now).toISOString();
+  (['Asia', 'London', 'NewYork'] as TradingSessionKey[]).forEach((sessKey) => {
+    const curPred = latestSyncedBiasPredictions[sessKey];
+    const shouldBePre = sessKey !== activeSession;
+    const syncedMandate = latestSyncedBiasMandates[sessKey];
+    if (
+      !curPred ||
+      curPred.mandate !== syncedMandate ||
+      curPred.isPreSessionPrediction !== shouldBePre
+    ) {
+      latestSyncedBiasPredictions = {
+        ...latestSyncedBiasPredictions,
+        [sessKey]: {
+          ...(curPred ?? createDefaultServerBiasPredictions(activeSession)[sessKey]),
+          mandate: syncedMandate,
+          isPreSessionPrediction: shouldBePre,
+          source:
+            !shouldBePre && curPred?.source === 'DEFAULT'
+              ? 'LIVE_ACTIVE'
+              : curPred?.source ?? 'DEFAULT',
+          updatedAt: curPred?.updatedAt || nowIso,
+        },
+      };
+      dirty = true;
+    }
+  });
+  lastTrackedActiveSessionForBias = activeSession;
+
   if (dirty) {
     savePersistedAuditorSharedState();
   }
@@ -4165,6 +4779,7 @@ function resolveActiveAuditorRules(now: number = Date.now()): {
   const sessionOrderModes = latestSyncedOrderModes;
   const sessionAdxOperators = latestSyncedAdxOperators;
   const sessionBiasMandates = latestSyncedBiasMandates;
+  const sessionBiasPredictions = latestSyncedBiasPredictions;
   const rawMaxCd = Math.max(
     activeDirective && activeDirective.cooldownUntil > now ? activeDirective.cooldownUntil : 0,
     latestSyncedAuditorCooldownUntil > now ? latestSyncedAuditorCooldownUntil : 0
@@ -4183,6 +4798,7 @@ function resolveActiveAuditorRules(now: number = Date.now()): {
     activeAdxOperator: sessionAdxOperators[activeSession],
     sessionBiasMandates,
     activeBiasMandate: sessionBiasMandates[activeSession],
+    sessionBiasPredictions,
     teamDeskParams: latestSyncedTeamDeskParams,
     deskDirectives: latestSyncedDeskDirectives,
     slRiskDirectives: latestSyncedSlRiskDirectives,
@@ -4281,8 +4897,8 @@ function detectOneWayMandateBlock(
   const sweep = indicators?.liquiditySweep;
   if (sweep && (sweep.adxDmsConfirmed || Number(sweep.confidenceScore || 0) >= 64)) {
     const sweepType = String(sweep.sweepType || '').toUpperCase();
-    const bslBlocksBull = mandate === 'BULLISH_ONLY' && sweepType === 'BSL_SWEEP';
-    const sslBlocksBear = mandate === 'BEARISH_ONLY' && sweepType === 'SSL_SWEEP';
+    const bslBlocksBull = mandate === 'BULLISH_ONLY' && sweepType.includes('BSL_SWEEP');
+    const sslBlocksBear = mandate === 'BEARISH_ONLY' && sweepType.includes('SSL_SWEEP');
     if (bslBlocksBull || sslBlocksBear || Boolean(sweep.opposesEffectiveBias)) {
       hardStructureOrSweepBlocked = true;
       reasons.push(
@@ -4311,6 +4927,136 @@ function detectOneWayMandateBlock(
     blocked: reasons.length > 0,
     reason: reasons.length > 0 ? reasons.join(' · ') : null,
     hardStructureOrSweepBlocked,
+  };
+}
+
+function evaluatePreSessionLiveConflictFallback(options: {
+  nowMs: number;
+  resolved: ReturnType<typeof resolveActiveAuditorRules>;
+  indicators: any;
+  rolledOver?: boolean;
+}): {
+  downgraded: boolean;
+  reason: string | null;
+  logItem?: BackendEngineLogItem;
+} {
+  const { nowMs, resolved, indicators, rolledOver = false } = options;
+  const mandate = resolved.activeBiasMandate;
+  if (mandate !== 'BULLISH_ONLY' && mandate !== 'BEARISH_ONLY') {
+    return { downgraded: false, reason: null };
+  }
+
+  const activeSession = resolved.activeSession;
+  const activePred = resolved.sessionBiasPredictions?.[activeSession];
+  const fromPreSessionPrediction =
+    rolledOver || activePred?.source === 'NEWS_AND_CARRYOVER';
+  if (!fromPreSessionPrediction) {
+    return { downgraded: false, reason: null };
+  }
+
+  const expectedBias: 'BULLISH' | 'BEARISH' =
+    mandate === 'BULLISH_ONLY' ? 'BULLISH' : 'BEARISH';
+  const opposingBias: 'BULLISH' | 'BEARISH' =
+    expectedBias === 'BULLISH' ? 'BEARISH' : 'BULLISH';
+
+  const blockCheck = detectOneWayMandateBlock(mandate, indicators);
+  const mm = indicators?.topDown?.macroMicroBias;
+  const macroMicroConflict = Boolean(
+    mm &&
+      (mm.alignmentMode === 'COUNTER_SELECTIVE' ||
+        (mm.microMomentumStrong && mm.microBias === opposingBias) ||
+        (mm.macroAdxStrong && mm.macroBias === opposingBias))
+  );
+  const td = indicators?.topDown;
+  const sixTfStrongOpposing = Boolean(
+    indicators?.biasAlignmentStatus === 'CONFLICT' &&
+      td &&
+      td.consensusBias === opposingBias &&
+      Number(td.totalScore || 0) >= Number(td.minScoreRequired || 60)
+  );
+  const pb = indicators?.pullbackReversal;
+  const confirmedReversalOpposing = Boolean(
+    pb &&
+      pb.phase === 'REVERSAL_CONFIRMED' &&
+      String(pb.reversalDirection || '').toUpperCase() === opposingBias
+  );
+
+  const conflictDetails: string[] = [];
+  if (blockCheck.hardStructureOrSweepBlocked && blockCheck.reason) {
+    conflictDetails.push(blockCheck.reason);
+  }
+  if (macroMicroConflict) {
+    conflictDetails.push(
+      `Konflik Makro/Mikro (${mm?.macroBias || '-'}/${mm?.microBias || '-'}, ${mm?.alignmentMode || 'CONFLICT'})`
+    );
+  }
+  if (sixTfStrongOpposing) {
+    conflictDetails.push(
+      `6-TF Live ${td?.consensusBias} (${td?.totalScore}/${td?.minScoreRequired})`
+    );
+  }
+  if (confirmedReversalOpposing) {
+    conflictDetails.push(`Reversal Confirmed ${opposingBias}`);
+  }
+
+  if (conflictDetails.length === 0) {
+    return { downgraded: false, reason: null };
+  }
+
+  const reasonText = conflictDetails.join(' · ');
+  const nowIso = new Date(nowMs).toISOString();
+
+  latestSyncedBiasMandates = enforceServerActiveSessionBiasMandates(
+    {
+      ...latestSyncedBiasMandates,
+      [activeSession]: 'AUTO_6TF',
+    },
+    activeSession
+  );
+  latestSyncedBiasPredictions = {
+    ...latestSyncedBiasPredictions,
+    [activeSession]: {
+      mandate: 'AUTO_6TF',
+      source: 'ANTI_DEADLOCK',
+      basisSummary: 'Fallback 6-TF (Konflik Live)',
+      rationale: `Prediksi pra-sesi ${mandate} otomatis diturunkan ke AUTO_6TF karena bentrok dengan data live: ${reasonText}.`.slice(
+        0,
+        220
+      ),
+      catalystLabel: activePred?.catalystLabel ?? null,
+      confidence: 66,
+      isPreSessionPrediction: false,
+      updatedAt: nowIso,
+    },
+  };
+  if (latestAuditorDirective) {
+    latestAuditorDirective = {
+      ...latestAuditorDirective,
+      biasMandates: latestSyncedBiasMandates,
+      sessionBiasPredictions: latestSyncedBiasPredictions,
+    };
+  }
+  latestSyncedUpdatedAt = nowMs;
+  syncMutatedAuditorRulesToAccountStates(activeSession);
+  savePersistedAuditorSharedState();
+
+  const summary = `Prediksi pra-sesi ${mandate} sesi ${activeSession} otomatis fallback ke AUTO_6TF (${reasonText})`;
+  antiDeadlockRuntime.mandateBlockedSinceMs = 0;
+  antiDeadlockRuntime.mandateBlockedSession = null;
+  antiDeadlockRuntime.mandateBlockedValue = null;
+  antiDeadlockRuntime.mandateBlockReason = null;
+  antiDeadlockRuntime.lastDowngradedAtIso = nowIso;
+  antiDeadlockRuntime.lastDowngradedFrom = mandate;
+  antiDeadlockRuntime.lastDowngradeSummary = summary;
+
+  return {
+    downgraded: true,
+    reason: reasonText,
+    logItem: {
+      division: '[7. AI AUDITOR]',
+      message: `[PRE-SESI → FALLBACK 6-TF] ${summary}.`,
+      type: 'cyber',
+    },
   };
 }
 
@@ -4384,18 +5130,26 @@ function decayNumericTowardBaseline(
   return decimals === 0 ? Math.round(nextVal) : Number(nextVal.toFixed(decimals));
 }
 
-function syncMutatedAuditorRulesToAccountStates(activeSession: TradingSessionKey): void {
+function syncMutatedAuditorRulesToAccountStates(
+  activeSession: TradingSessionKey,
+  options?: { activeRulesChanged?: boolean }
+): void {
+  const activeRulesChanged = options?.activeRulesChanged ?? true;
   for (const st of accountEngineStates.values()) {
     st.sessionParams = latestSyncedSessionParams;
     st.sessionBiasMandates = latestSyncedBiasMandates;
     st.biasMandate = latestSyncedBiasMandates[activeSession];
     st.activeSession = activeSession;
     st.learning.currentAdxThreshold = latestSyncedSessionParams[activeSession].adxH4;
-    st.pendingRulesUpdateRefresh = true;
-    st.consecutiveBiasConflictTicks = 0;
-    st.lastConflictSignature = '';
+    if (activeRulesChanged) {
+      st.pendingRulesUpdateRefresh = true;
+      st.consecutiveBiasConflictTicks = 0;
+      st.lastConflictSignature = '';
+    }
   }
-  cachedAdxSnapshot.expiresAt = 0;
+  if (activeRulesChanged) {
+    cachedAdxSnapshot.expiresAt = 0;
+  }
 }
 
 function buildAntiDeadlockStatusSnapshot(
@@ -4539,10 +5293,24 @@ function evaluateAntiDeadlockAndAutoDecay(params: {
           nextMandates,
           activeSession
         );
+        latestSyncedBiasPredictions = {
+          ...latestSyncedBiasPredictions,
+          [activeSession]: {
+            mandate: 'AUTO_6TF',
+            source: 'ANTI_DEADLOCK',
+            basisSummary: 'Anti-Deadlock 15m',
+            rationale: `Mandat ${prevMandate} terblokir (${blockCheck.reason}) ≥ 15m → diturunkan ke AUTO_6TF.`,
+            catalystLabel: latestSyncedBiasPredictions[activeSession]?.catalystLabel ?? null,
+            confidence: 65,
+            isPreSessionPrediction: false,
+            updatedAt: nowIso,
+          },
+        };
         if (latestAuditorDirective) {
           latestAuditorDirective = {
             ...latestAuditorDirective,
             biasMandates: latestSyncedBiasMandates,
+            sessionBiasPredictions: latestSyncedBiasPredictions,
           };
         }
         latestSyncedUpdatedAt = nowMs;
@@ -4731,11 +5499,6 @@ function evaluateAntiDeadlockAndAutoDecay(params: {
   return { mutatedRules, emittedLogs, snapshot };
 }
 
-let latestDualTeamEntryApproval: AiAuditorDualTeamApprovalSnapshot | null = null;
-let latestSyncedAuditorModel: AuditorModelId = 'gemini-4-hydrogen';
-let lastLoggedActiveBiasSig = '';
-let lastLoggedDualApprovalSig = '';
-
 function buildGeminiAuditorSyncMeta(
   resolved: ReturnType<typeof resolveActiveAuditorRules>
 ): {
@@ -4752,12 +5515,112 @@ function buildGeminiAuditorSyncMeta(
         ? new Date(resolved.authoritativeUpdatedAt).toISOString()
         : null;
   const modelUsed = sanitizeServerAuditorModel(
-    (resolved as any)?.aiModel || latestSyncedAuditorModel
+    (resolved as any)?.aiModel || runtimeStateStore.getLatestSyncedAuditorModel()
   );
   const directiveSummary = dir?.reasoning
     ? String(dir.reasoning).slice(0, 140)
     : `Sinkron ${resolved.activeSession} · Mandat ${resolved.activeBiasMandate} · MinSkor ${resolved.activeSessionParams.minScore} · OCO & ICT Independen`;
   return { syncedAt, modelUsed, directiveSummary };
+}
+
+export interface CrossTeamPendingOrderLike {
+  id?: string;
+  orderType?: string;
+  type?: string;
+  direction?: 'BUY' | 'SELL' | string;
+  comment?: string;
+}
+
+export interface CrossTeamNettingResult {
+  blocked: boolean;
+  opposingTeam: 'Tim ICT Ring Squad' | 'Tim OCO' | '';
+  opposingSource: 'OPEN_POSITION' | 'PENDING_OCO' | 'NONE';
+  reason: string;
+}
+
+/**
+ * Mengecek apakah ada posisi aktif atau pending order OCO berlawanan arah di TIM LAIN.
+ * Mencegah Tim OCO dan Tim ICT Ring Squad entry berlawanan arah secara bersamaan (Anti-Hedge).
+ * Beroperasi murni in-memory O(N) (< 5ms) dan non-destruktif (hanya menahan entry baru).
+ */
+function hasOpposingPositionAcrossTeams(
+  positions: Array<{
+    id?: string;
+    direction?: string;
+    type?: string;
+    volume?: number;
+    openPrice?: number;
+    sl?: number;
+    tp?: number;
+    comment?: string;
+  }> = [],
+  candidateDirection: 'BUY' | 'SELL',
+  candidateIsRingSquad: boolean,
+  pendingOrders: CrossTeamPendingOrderLike[] = []
+): CrossTeamNettingResult {
+  const opposingDir: 'BUY' | 'SELL' = candidateDirection === 'BUY' ? 'SELL' : 'BUY';
+  const normDir = (raw?: string): 'BUY' | 'SELL' | null => {
+    const up = String(raw || '').toUpperCase();
+    if (up.includes('BUY')) return 'BUY';
+    if (up.includes('SELL')) return 'SELL';
+    return null;
+  };
+  const isRingComment = (comment?: string): boolean => {
+    const up = String(comment || '').toUpperCase();
+    return up.includes('ICT_RING') || up.includes('RING_SQUAD') || up.includes('ICT-DMS-RING');
+  };
+
+  // 1. Cek posisi broker terbuka di tim lawan
+  const opposingOpenPos = (Array.isArray(positions) ? positions : []).find((p) => {
+    if (!p) return false;
+    const posDir = normDir(p.direction ?? p.type);
+    if (posDir !== opposingDir) return false;
+    const isRingPos = isRingSquadBrokerPosition(p as RingBrokerPosition) || isRingComment(p.comment);
+    return candidateIsRingSquad ? !isRingPos : isRingPos;
+  });
+
+  if (opposingOpenPos) {
+    const opposingTeam: 'Tim ICT Ring Squad' | 'Tim OCO' = candidateIsRingSquad
+      ? 'Tim OCO'
+      : 'Tim ICT Ring Squad';
+    return {
+      blocked: true,
+      opposingTeam,
+      opposingSource: 'OPEN_POSITION',
+      reason: `Cross-Tim Netting: Ditahan karena ${opposingTeam} memiliki posisi ${opposingDir} aktif (Anti-Hedge)`,
+    };
+  }
+
+  // 2. Cek pending order aktif di tim lawan (termasuk pending OCO BUY_LIMIT/BUY_STOP/SELL_LIMIT/SELL_STOP)
+  const opposingPending = (Array.isArray(pendingOrders) ? pendingOrders : []).find((po) => {
+    if (!po) return false;
+    const pendDir = normDir(po.direction ?? po.orderType ?? po.type);
+    if (pendDir !== opposingDir) return false;
+    const isRingPend = isRingComment(po.comment);
+    return candidateIsRingSquad ? !isRingPend : isRingPend;
+  });
+
+  if (opposingPending) {
+    const opposingTeam: 'Tim ICT Ring Squad' | 'Tim OCO' = candidateIsRingSquad
+      ? 'Tim OCO'
+      : 'Tim ICT Ring Squad';
+    const orderLabel = String(
+      opposingPending.orderType || opposingPending.type || opposingDir
+    ).toUpperCase();
+    return {
+      blocked: true,
+      opposingTeam,
+      opposingSource: 'PENDING_OCO',
+      reason: `Cross-Tim Netting: Ditahan karena ${opposingTeam} memiliki pending OCO ${orderLabel} (${opposingDir}) aktif (Anti-Hedge)`,
+    };
+  }
+
+  return {
+    blocked: false,
+    opposingTeam: '',
+    opposingSource: 'NONE',
+    reason: '',
+  };
 }
 
 function evaluateAiAuditorDualTeamApproval(params: {
@@ -4769,6 +5632,18 @@ function evaluateAiAuditorDualTeamApproval(params: {
   isOcoSessionLocked: boolean;
   auditorCooldownActive: boolean;
   newsIntel?: ReturnType<typeof getEnrichedMeja6NewsIntelSnapshot> | null;
+  htfContext?: HtfContextGuardSnapshot | null;
+  openPositions?: Array<{
+    id?: string;
+    direction?: string;
+    type?: string;
+    volume?: number;
+    openPrice?: number;
+    sl?: number;
+    tp?: number;
+    comment?: string;
+  }>;
+  pendingOrders?: CrossTeamPendingOrderLike[];
   emitTransitionLogs?: boolean;
 }): {
   snapshot: AiAuditorDualTeamApprovalSnapshot;
@@ -4783,8 +5658,12 @@ function evaluateAiAuditorDualTeamApproval(params: {
     isOcoSessionLocked,
     auditorCooldownActive,
     newsIntel,
+    htfContext: passedHtfContext,
+    openPositions = [],
+    pendingOrders = [],
     emitTransitionLogs = true,
   } = params;
+  const htfContext = passedHtfContext ?? indicators.htfContextGuard ?? null;
   const nowIso = new Date(nowMs).toISOString();
   const emittedLogs: Array<{
     division: string;
@@ -4806,113 +5685,252 @@ function evaluateAiAuditorDualTeamApproval(params: {
     summary: `Bias aktif ${indicators.effectiveBias}`,
   };
 
-  // 1. Evaluate Tim OCO Independently (100% Bebas dari MOMENTUM_EXHAUSTED & Lock Tim ICT)
-  const ocoDir: 'BUY' | 'SELL' | 'NONE' =
-    indicators.effectiveBias === 'BULLISH'
-      ? 'BUY'
-      : indicators.effectiveBias === 'BEARISH'
-        ? 'SELL'
-        : 'NONE';
-  const ocoSidePaused =
-    (ocoDir === 'BUY' && resolved.teamDeskParams.meja2Buy.cautionMode === 'PAUSE_SIDE') ||
-    (ocoDir === 'SELL' && resolved.teamDeskParams.meja3Sell.cautionMode === 'PAUSE_SIDE');
-  const ocoAtrBlocked = Boolean(indicators.atrVolatilitySynergy?.blocksNewEntry);
-  const ocoStructureBlocked =
-    (resolved.teamDeskParams.meja1Oco.requireStructureConfluence ||
-      resolved.teamDeskParams.meja1Oco.structureAnchorPriority === 'CONFLUENCE_ONLY') &&
-    indicators.marketStructure?.confluenceStatus === 'COUNTER_ZONE_WARNING';
-  const ocoSweepTrap = Boolean(
-    indicators.liquiditySweep?.adxDmsConfirmed &&
-      indicators.liquiditySweep?.opposesEffectiveBias &&
-      indicators.liquiditySweep?.confidenceScore >= 64
-  );
+  const cbSnap = geminiCircuitBreaker.getSnapshot(nowMs);
+  const failClosed = evaluateMeja7FailClosedState({ circuitBreaker: cbSnap });
 
-  let ocoApproved =
-    !isWeekendWita &&
-    !isOcoSessionLocked &&
-    !auditorCooldownActive &&
-    !ocoAtrBlocked &&
-    !ocoSidePaused &&
-    !ocoStructureBlocked &&
-    !ocoSweepTrap &&
-    Boolean(indicators.entryAllowed) &&
-    ocoDir !== 'NONE';
+  let ocoDecision: AiAuditorTeamEntryDecision;
+  let ictDecision: AiAuditorTeamEntryDecision;
+  let effectiveFailClosedActive = failClosed.failClosedActive;
+  let effectiveFailClosedReason = failClosed.reason;
+  let effectiveAiBrainStatus = failClosed.aiBrainStatus;
 
-  const ocoSelective =
-    macroMicro.alignmentMode === 'COUNTER_SELECTIVE' ||
-    macroMicro.alignmentMode === 'MICRO_ACTIVE_LOW_MACRO';
-  const ocoStatus: AiAuditorTeamApprovalStatus = ocoApproved
-    ? ocoSelective
-      ? 'SELECTIVE_APPROVED'
-      : 'APPROVED'
-    : 'HELD';
-  const psychPostureNote =
-    newsIntel?.psychLevelIntel?.sourceStatus === 'EXTERNAL_FRESH' &&
-    newsIntel.psychLevelIntel.nearestAny
-      ? ` · Level Psikologis $${newsIntel.psychLevelIntel.nearestAny.price.toFixed(0)} (${newsIntel.psychLevelIntel.momentumPosture})`
-      : '';
-  const ocoReason = isWeekendWita
-    ? 'Pasar akhir pekan tutup (WITA).'
-    : isOcoSessionLocked
-      ? 'Target/Limit Sesi Tim OCO tercapai (Stay Awake aktif).'
-      : auditorCooldownActive
-        ? 'Cooldown AI Auditor aktif.'
-        : ocoAtrBlocked
-          ? indicators.atrVolatilitySynergy?.blockReason || 'Veto darurat ATR Meja 5/AI Indikator.'
-          : ocoSidePaused
-            ? `Sisi ${ocoDir} berstatus PAUSE_SIDE dari audit Gemini.`
-            : ocoSweepTrap
-              ? `Anti-Trap Sweep lawan arah: ${indicators.liquiditySweep?.summaryLabel || 'BSL/SSL Sweep'}`
-              : ocoStructureBlocked
-                ? `Terhalang zona lawan: ${indicators.marketStructure?.opposingZoneLabel || 'COUNTER_ZONE_WARNING'}`
-                : !indicators.entryAllowed || ocoDir === 'NONE'
-                  ? indicators.antiFakeoutShortLabel || indicators.antiFakeoutReason
-                  : `DISETUJUI REAL-TIME ${ocoDir} (${macroMicro.alignmentMode}) · ${indicators.ocoBracketPairLabel}${psychPostureNote}`;
+  try {
+    // 1. Evaluate Tim OCO Independently (100% Bebas dari MOMENTUM_EXHAUSTED & Lock Tim ICT)
+    const ocoDir: 'BUY' | 'SELL' | 'NONE' =
+      indicators.effectiveBias === 'BULLISH'
+        ? 'BUY'
+        : indicators.effectiveBias === 'BEARISH'
+          ? 'SELL'
+          : 'NONE';
+    const ocoSidePaused =
+      (ocoDir === 'BUY' && resolved.teamDeskParams.meja2Buy.cautionMode === 'PAUSE_SIDE') ||
+      (ocoDir === 'SELL' && resolved.teamDeskParams.meja3Sell.cautionMode === 'PAUSE_SIDE');
+    const ocoAtrBlocked = Boolean(indicators.atrVolatilitySynergy?.blocksNewEntry);
+    const ocoCrossTeamNetting: CrossTeamNettingResult =
+      ocoDir === 'BUY' || ocoDir === 'SELL'
+        ? hasOpposingPositionAcrossTeams(openPositions, ocoDir, false, pendingOrders)
+        : { blocked: false, opposingTeam: '', opposingSource: 'NONE', reason: '' };
+    const ocoStructureBlocked =
+      (resolved.teamDeskParams.meja1Oco.requireStructureConfluence ||
+        resolved.teamDeskParams.meja1Oco.structureAnchorPriority === 'CONFLUENCE_ONLY') &&
+      indicators.marketStructure?.confluenceStatus === 'COUNTER_ZONE_WARNING';
+    const ocoSweepTrap = Boolean(
+      indicators.liquiditySweep?.adxDmsConfirmed &&
+        indicators.liquiditySweep?.opposesEffectiveBias &&
+        indicators.liquiditySweep?.confidenceScore >= 64
+    );
+    const ocoHtfBlocked = Boolean(
+      htfContext &&
+        ((ocoDir === 'BUY' && !htfContext.allowsLongs) ||
+          (ocoDir === 'SELL' && !htfContext.allowsShorts))
+    );
+    const baseMinOcoScore =
+      indicators.sessionBiasFilter?.effectiveMinScore ?? indicators.topDown?.minScoreRequired ?? 65;
+    const htfMinScoreBonus = htfContext?.minScoreBonus ?? 0;
+    const ocoTotalScore = indicators.topDown?.totalScore ?? 0;
+    const ocoHtfScoreBlocked = Boolean(
+      htfContext &&
+        htfMinScoreBonus > 0 &&
+        ocoDir !== 'NONE' &&
+        ocoTotalScore < baseMinOcoScore + htfMinScoreBonus
+    );
 
-  const ocoDecision: AiAuditorTeamEntryDecision = {
-    team: 'OCO',
-    status: ocoStatus,
-    approved: ocoApproved,
-    selectiveMode: ocoSelective,
-    allowedDirection: ocoApproved ? ocoDir : 'NONE',
-    macroMicroMode: macroMicro.alignmentMode,
-    scoreLabel: `Skor 6-TF ${indicators.topDown?.totalScore ?? 0}/${indicators.sessionBiasFilter?.effectiveMinScore ?? indicators.topDown?.minScoreRequired ?? 65}`,
-    reason: ocoReason,
-    geminiRuleNote: `${resolved.activeSession} · Mandat ${resolved.activeBiasMandate} · ${syncMeta.directiveSummary}`,
-    isolatedFromOtherTeam: true,
-    checkedAt: nowIso,
-  };
+    const ocoApproved =
+      !effectiveFailClosedActive &&
+      !isWeekendWita &&
+      !isOcoSessionLocked &&
+      !auditorCooldownActive &&
+      !ocoAtrBlocked &&
+      !ocoCrossTeamNetting.blocked &&
+      !ocoHtfBlocked &&
+      !ocoHtfScoreBlocked &&
+      !ocoSidePaused &&
+      !ocoStructureBlocked &&
+      !ocoSweepTrap &&
+      Boolean(indicators.entryAllowed) &&
+      ocoDir !== 'NONE';
 
-  // 2. Evaluate Tim ICT Independently (Single Source of Truth dari ICT-DMS Ring Squad · 100% Bebas Lock OCO)
-  const ictDecision: AiAuditorTeamEntryDecision = ringSquadSnapshot?.aiAuditorApproval ?? {
-    team: 'ICT',
-    status: 'HELD',
-    approved: false,
-    selectiveMode: false,
-    allowedDirection: 'NONE',
-    macroMicroMode: macroMicro.alignmentMode,
-    scoreLabel: 'M15 Standby',
-    reason: 'Menunggu sinkronisasi evaluasi M15 ICT-DMS Ring Squad.',
-    geminiRuleNote: syncMeta.directiveSummary,
-    isolatedFromOtherTeam: true,
-    checkedAt: nowIso,
-  };
+    const ocoSelective =
+      macroMicro.alignmentMode === 'COUNTER_SELECTIVE' ||
+      macroMicro.alignmentMode === 'MICRO_ACTIVE_LOW_MACRO';
+    const ocoStatus: AiAuditorTeamApprovalStatus = ocoApproved
+      ? ocoSelective
+        ? 'SELECTIVE_APPROVED'
+        : 'APPROVED'
+      : 'HELD';
+    const psychPostureNote =
+      newsIntel?.psychLevelIntel?.sourceStatus === 'EXTERNAL_FRESH' &&
+      newsIntel.psychLevelIntel.nearestAny
+        ? ` · Level Psikologis $${newsIntel.psychLevelIntel.nearestAny.price.toFixed(0)} (${newsIntel.psychLevelIntel.momentumPosture})`
+        : '';
+    const ocoReason = effectiveFailClosedActive
+      ? effectiveFailClosedReason
+      : isWeekendWita
+        ? 'Pasar akhir pekan tutup (WITA).'
+        : isOcoSessionLocked
+          ? 'Target/Limit Sesi Tim OCO tercapai (Stay Awake aktif).'
+          : auditorCooldownActive
+            ? 'Cooldown AI Auditor aktif.'
+            : ocoAtrBlocked
+              ? indicators.atrVolatilitySynergy?.blockReason || 'Veto darurat ATR AI Indikator (Meja 7).'
+              : ocoCrossTeamNetting.blocked
+                ? ocoCrossTeamNetting.reason
+                : ocoHtfBlocked && htfContext
+                  ? `HTF Context Block: OCO ${ocoDir} ditahan melawan tren Monthly kuat (${htfContext.monthlyBias} ADX ${htfContext.monthlyAdx.toFixed(1)} > 45).`
+                  : ocoHtfScoreBlocked && htfContext
+                    ? `HTF Context Filter (+${htfMinScoreBonus} pts): Skor 6-TF ${ocoTotalScore}/${baseMinOcoScore + htfMinScoreBonus} belum memenuhi ambang (${htfContext.contextLabel}).`
+                    : ocoSidePaused
+                      ? `Sisi ${ocoDir} berstatus PAUSE_SIDE dari audit Gemini.`
+                      : ocoSweepTrap
+                        ? `Anti-Trap Sweep lawan arah: ${indicators.liquiditySweep?.summaryLabel || 'BSL/SSL Sweep'}`
+                        : ocoStructureBlocked
+                          ? `Terhalang zona lawan: ${indicators.marketStructure?.opposingZoneLabel || 'COUNTER_ZONE_WARNING'}`
+                          : !indicators.entryAllowed || ocoDir === 'NONE'
+                            ? indicators.antiFakeoutShortLabel || indicators.antiFakeoutReason
+                            : `DISETUJUI REAL-TIME ${ocoDir} (${macroMicro.alignmentMode}) · ${indicators.ocoBracketPairLabel}${psychPostureNote}`;
+
+    ocoDecision = {
+      team: 'OCO',
+      status: ocoStatus,
+      approved: ocoApproved,
+      selectiveMode: ocoSelective,
+      allowedDirection: ocoApproved ? ocoDir : 'NONE',
+      macroMicroMode: macroMicro.alignmentMode,
+      scoreLabel: `Skor 6-TF ${ocoTotalScore}/${baseMinOcoScore + htfMinScoreBonus}${htfMinScoreBonus > 0 ? ` (HTF +${htfMinScoreBonus})` : ''}`,
+      reason: ocoReason,
+      geminiRuleNote: `${resolved.activeSession} · Mandat ${resolved.activeBiasMandate} · ${syncMeta.directiveSummary}`,
+      isolatedFromOtherTeam: true,
+      crossTeamNettingBlocked: ocoCrossTeamNetting.blocked,
+      opposingTeam: ocoCrossTeamNetting.opposingTeam,
+      checkedAt: nowIso,
+    };
+
+    // 2. Evaluate Tim ICT Independently (Single Source of Truth dari ICT-DMS Ring Squad · 100% Bebas Lock OCO)
+    const rawIctDecision: AiAuditorTeamEntryDecision = ringSquadSnapshot?.aiAuditorApproval ?? {
+      team: 'ICT',
+      status: 'HELD',
+      approved: false,
+      selectiveMode: false,
+      allowedDirection: 'NONE',
+      macroMicroMode: macroMicro.alignmentMode,
+      scoreLabel: 'M15 Standby',
+      reason: 'Menunggu sinkronisasi evaluasi M15 ICT-DMS Ring Squad.',
+      geminiRuleNote: syncMeta.directiveSummary,
+      isolatedFromOtherTeam: true,
+      checkedAt: nowIso,
+    };
+    const ictCandidateDir: 'BUY' | 'SELL' | 'NONE' =
+      rawIctDecision.allowedDirection !== 'NONE'
+        ? rawIctDecision.allowedDirection
+        : ringSquadSnapshot?.bias === 'BUY' || ringSquadSnapshot?.bias === 'SELL'
+          ? ringSquadSnapshot.bias
+          : 'NONE';
+    const ictCrossTeamNetting: CrossTeamNettingResult =
+      ictCandidateDir === 'BUY' || ictCandidateDir === 'SELL'
+        ? hasOpposingPositionAcrossTeams(openPositions, ictCandidateDir, true, pendingOrders)
+        : { blocked: false, opposingTeam: '', opposingSource: 'NONE', reason: '' };
+    const effectiveIctCrossTeamBlocked = Boolean(
+      !ringSquadSnapshot?.activeTrade &&
+        (ictCrossTeamNetting.blocked || rawIctDecision.crossTeamNettingBlocked)
+    );
+    const effectiveIctCrossTeamReason =
+      ictCrossTeamNetting.reason ||
+      (rawIctDecision.crossTeamNettingBlocked ? rawIctDecision.reason : '');
+    const effectiveIctOpposingTeam: 'Tim ICT Ring Squad' | 'Tim OCO' | '' =
+      ictCrossTeamNetting.opposingTeam || rawIctDecision.opposingTeam || (effectiveIctCrossTeamBlocked ? 'Tim OCO' : '');
+    const ictHtfBlocked = Boolean(
+      htfContext &&
+        htfContext.monthlyBias !== 'CHOPPY' &&
+        htfContext.monthlyAdx > 45 &&
+        ((ictCandidateDir === 'BUY' && !htfContext.allowsLongs) ||
+          (ictCandidateDir === 'SELL' && !htfContext.allowsShorts))
+    );
+    ictDecision = effectiveFailClosedActive
+      ? {
+          ...rawIctDecision,
+          status: 'HELD',
+          approved: false,
+          allowedDirection: 'NONE',
+          reason: effectiveFailClosedReason,
+          checkedAt: nowIso,
+        }
+      : effectiveIctCrossTeamBlocked
+        ? {
+            ...rawIctDecision,
+            status: 'HELD',
+            approved: false,
+            allowedDirection: 'NONE',
+            reason: effectiveIctCrossTeamReason,
+            crossTeamNettingBlocked: true,
+            opposingTeam: effectiveIctOpposingTeam,
+            checkedAt: nowIso,
+          }
+        : ictHtfBlocked && htfContext
+          ? {
+              ...rawIctDecision,
+              status: 'HELD',
+              approved: false,
+              allowedDirection: 'NONE',
+              reason: `HTF Context Block: Tim ICT ${ictCandidateDir} ditahan melawan tren Monthly kuat (${htfContext.monthlyBias} ADX ${htfContext.monthlyAdx.toFixed(1)} > 45).`,
+              checkedAt: nowIso,
+            }
+          : rawIctDecision;
+  } catch (evalErr: any) {
+    // Fail-Closed Default Safe State: NEVER default to ALLOW if Meja 7 evaluation errors
+    const errEval = evaluateMeja7FailClosedState({
+      circuitBreaker: cbSnap,
+      evaluationError: evalErr?.message || String(evalErr),
+    });
+    effectiveFailClosedActive = true;
+    effectiveFailClosedReason = errEval.reason;
+    effectiveAiBrainStatus = errEval.aiBrainStatus;
+    ocoDecision = {
+      team: 'OCO',
+      status: 'HELD',
+      approved: false,
+      selectiveMode: false,
+      allowedDirection: 'NONE',
+      macroMicroMode: macroMicro.alignmentMode,
+      scoreLabel: 'Fail-Closed Safe Mode',
+      reason: effectiveFailClosedReason,
+      geminiRuleNote: syncMeta.directiveSummary,
+      isolatedFromOtherTeam: true,
+      checkedAt: nowIso,
+    };
+    ictDecision = {
+      team: 'ICT',
+      status: 'HELD',
+      approved: false,
+      selectiveMode: false,
+      allowedDirection: 'NONE',
+      macroMicroMode: macroMicro.alignmentMode,
+      scoreLabel: 'Fail-Closed Safe Mode',
+      reason: effectiveFailClosedReason,
+      geminiRuleNote: syncMeta.directiveSummary,
+      isolatedFromOtherTeam: true,
+      checkedAt: nowIso,
+    };
+  }
 
   const snapshot: AiAuditorDualTeamApprovalSnapshot = {
     oco: ocoDecision,
     ict: ictDecision,
+    vetoAuthority: 'MEJA_7_AI_INDICATOR',
+    aiBrainStatus: effectiveAiBrainStatus,
+    failClosedActive: effectiveFailClosedActive,
+    failClosedReason: effectiveFailClosedReason || undefined,
+    circuitBreakerState: cbSnap.state,
     geminiSyncedAt: syncMeta.syncedAt,
     geminiModelUsed: syncMeta.modelUsed,
     geminiDirectiveSummary: syncMeta.directiveSummary,
     updatedAt: nowIso,
   };
-  latestDualTeamEntryApproval = snapshot;
+  runtimeStateStore.setLatestDualTeamApproval(snapshot);
 
   // Deduplicated CCTV transition logging (ZERO toast pop-ups)
   if (emitTransitionLogs) {
     const biasSig = `${macroMicro.alignmentMode}|${macroMicro.macroBias}|${macroMicro.microBias}|${macroMicro.activeDirection}`;
-    if (biasSig !== lastLoggedActiveBiasSig) {
-      lastLoggedActiveBiasSig = biasSig;
+    if (runtimeStateStore.consumeBiasLogSignature(biasSig)) {
       emittedLogs.push({
         division: '[1. OCO SETUP]',
         message: `[BIAS AKTIF MAKRO+MIKRO] ${macroMicro.summary}`,
@@ -4925,13 +5943,34 @@ function evaluateAiAuditorDualTeamApproval(params: {
       });
     }
 
-    const approvalSig = `OCO:${ocoDecision.status}:${ocoDecision.allowedDirection}|ICT:${ictDecision.status}:${ictDecision.allowedDirection}`;
-    if (approvalSig !== lastLoggedDualApprovalSig) {
-      lastLoggedDualApprovalSig = approvalSig;
+    const approvalSig = `FC:${effectiveFailClosedActive ? '1' : '0'}|OCO:${ocoDecision.status}:${ocoDecision.allowedDirection}:CTN${ocoDecision.crossTeamNettingBlocked ? '1' : '0'}|ICT:${ictDecision.status}:${ictDecision.allowedDirection}:CTN${ictDecision.crossTeamNettingBlocked ? '1' : '0'}`;
+    if (runtimeStateStore.consumeDualApprovalLogSignature(approvalSig)) {
       emittedLogs.push({
         division: '[7. AI AUDITOR]',
-        message: `[PERSETUJUAN DUAL-TIM REAL-TIME] Tim OCO: ${ocoDecision.status}${ocoDecision.allowedDirection !== 'NONE' ? ` (${ocoDecision.allowedDirection})` : ''} [${ocoDecision.macroMicroMode}] | Tim ICT: ${ictDecision.status}${ictDecision.allowedDirection !== 'NONE' ? ` (${ictDecision.allowedDirection})` : ''} [${ictDecision.macroMicroMode}] · Independen & Sinkron Gemini.`,
-        type: ocoDecision.approved || ictDecision.approved ? 'cyber' : 'info',
+        message: effectiveFailClosedActive
+          ? `[AI BRAIN OFFLINE · SAFE MODE] ${effectiveFailClosedReason}`
+          : `[PERSETUJUAN DUAL-TIM REAL-TIME · VETO TUNGGAL MEJA 7] Tim OCO: ${ocoDecision.status}${ocoDecision.allowedDirection !== 'NONE' ? ` (${ocoDecision.allowedDirection})` : ''} [${ocoDecision.macroMicroMode}] | Tim ICT: ${ictDecision.status}${ictDecision.allowedDirection !== 'NONE' ? ` (${ictDecision.allowedDirection})` : ''} [${ictDecision.macroMicroMode}] · Independen & Sinkron Gemini.`,
+        type: effectiveFailClosedActive
+          ? 'error'
+          : ocoDecision.approved || ictDecision.approved
+            ? 'cyber'
+            : 'info',
+      });
+    }
+
+    const ctnBlocks: string[] = [];
+    if (ocoDecision.crossTeamNettingBlocked) {
+      ctnBlocks.push(`Tim OCO HELD (${ocoDecision.reason})`);
+    }
+    if (ictDecision.crossTeamNettingBlocked) {
+      ctnBlocks.push(`Tim ICT HELD (${ictDecision.reason})`);
+    }
+    const ctnSig = ctnBlocks.length > 0 ? ctnBlocks.join('|') : 'CLEAR';
+    if (runtimeStateStore.consumeCrossTeamNettingLogSignature(ctnSig) && ctnBlocks.length > 0) {
+      emittedLogs.push({
+        division: '[7. AI AUDITOR]',
+        message: `[CROSS-TIM NETTING · ANTI-HEDGE] ${ctnBlocks.join(' | ')}`,
+        type: 'warning',
       });
     }
   }
@@ -5034,6 +6073,7 @@ interface StopOcoSignalSnapshot {
   pullbackReversal: PullbackReversalSnapshot;
   liquiditySweep: LiquiditySweepSnapshot;
   downTopFlip: DownTopFlipSnapshot;
+  htfContextGuard?: HtfContextGuardSnapshot;
   atrVolatilitySynergy?: AtrVolatilitySynergySnapshot;
   sharpBrief: AiIndicatorSharpBrief;
   sessionBiasFilter?: AiSessionBiasFilterSnapshot;
@@ -5084,7 +6124,11 @@ function buildDefaultLiquiditySweepSnapshot(): LiquiditySweepSnapshot {
   };
 }
 
+const DEFAULT_REVERSE_TRAILING_ACTIVE = true;
+const REVERSE_TRIGGERS_ADX_GATE = 22;
+
 function buildDefaultDownTopFlipSnapshot(): DownTopFlipSnapshot {
+  const heldReason = 'FLIP dinonaktifkan. Reversal ditangani oleh Reverse Trailing (Meja 2/3).';
   return {
     steps: [
       { tf: 'M1', orderIndex: 1, adx: 18.5, adxSlope: 0.5, plusDi: 22.8, minusDi: 19.4, diDiff: 3.4, dmsBias: 'BULLISH', weight: 32, earnedScore: 0, ignitionPassed: false },
@@ -5098,17 +6142,29 @@ function buildDefaultDownTopFlipSnapshot(): DownTopFlipSnapshot {
     minRequiredScore: 56,
     downTopBias: 'CHOPPY',
     macroReferenceBias: 'BULLISH',
-    counterTargetBias: 'BEARISH',
+    counterTargetBias: 'CHOPPY',
     flipQualificationPath: 'NONE',
     alignedLowerTfCount: 0,
     microIgnitionActive: false,
     opposingWallPenalty: 0,
     structureTrigger: 'NONE',
-    structureTriggerDetail: 'Menunggu konfirmasi CHoCH murni, Liquidity Sweep, atau Exhaustion Pullback (ADX/DMS)',
+    structureTriggerDetail: heldReason,
     flipAllowedDirection: 'NONE',
     flipReady: false,
-    summaryLabel: 'BURU COUNTER-TREND BEARISH (0/56 · Lawan Makro H4/H1 BULLISH)',
-    reason: 'Belum ada pembalikan/pullback melawan tren makro H4/H1 di M1–M15',
+    summaryLabel: 'MEJA 4 FLIP HELD · REVERSE TRAILING AKTIF (M2/M3)',
+    reason: heldReason,
+    proactiveScout: {
+      proactiveMode: 'STANDBY',
+      proactiveTriggered: false,
+      targetDirection: 'NONE',
+      targetBias: 'HOLD',
+      topDownBiasBeforeOverride: 'HOLD',
+      overridesTopDown6Tf: false,
+      overrideGateQualified: false,
+      auditorVerdict: 'HELD',
+      auditorReason: heldReason,
+      triggerEvidence: heldReason,
+    },
   };
 }
 
@@ -5691,12 +6747,6 @@ function computeLiquiditySweepSnapshot(params: {
  *   - 6-TF Top-Down HOLD    -> hunts dominant bottom-up reversal to override HOLD
  * Optional `forcedTargetBias` is used exclusively by Post-Meeting 30s FLIP to validate a specific post-SL flip direction.
  */
-const MAX_RECENT_FLIP_VETOES = 12;
-let lastGlobalFlipVetoEvent: FlipVetoEvent | null = null;
-let recentFlipVetoesHistory: FlipVetoEvent[] = [];
-let lastGlobalFlipVetoSig = '';
-let lastGlobalFlipVetoAt = 0;
-
 function recordFlipVetoEvent(params: {
   assessment: FlipVetoAssessment;
   proactiveMode: 'REVERSAL' | 'PULLBACK';
@@ -5711,8 +6761,9 @@ function recordFlipVetoEvent(params: {
   }
   const nowMs = params.nowMs ?? Date.now();
   const sig = `${assessment.proposedDirection}|${assessment.hardVetoCode}|${synergy.activeProfileKey}|${Math.round(assessment.dangerScore / 8)}`;
-  if (lastGlobalFlipVetoEvent && lastGlobalFlipVetoSig === sig && nowMs - lastGlobalFlipVetoAt < 18_000) {
-    return { event: lastGlobalFlipVetoEvent, isNew: false };
+  const existingDuplicate = runtimeStateStore.checkFlipVetoDuplicate(sig, nowMs, 18_000);
+  if (existingDuplicate) {
+    return { event: existingDuplicate, isNew: false };
   }
 
   const dir = assessment.proposedDirection;
@@ -5736,10 +6787,7 @@ function recordFlipVetoEvent(params: {
     spikeRatio: synergy.recentMaxSpikeRatio,
   };
 
-  lastGlobalFlipVetoEvent = event;
-  lastGlobalFlipVetoSig = sig;
-  lastGlobalFlipVetoAt = nowMs;
-  recentFlipVetoesHistory = [event, ...recentFlipVetoesHistory].slice(0, MAX_RECENT_FLIP_VETOES);
+  runtimeStateStore.commitFlipVetoEvent(event, sig, nowMs);
   teamOpsCounters.flipVetoedByAi = (teamOpsCounters.flipVetoedByAi ?? 0) + 1;
   teamOpsCounters.updatedAt = event.timestamp;
   return { event, isNew: true };
@@ -5748,17 +6796,8 @@ function recordFlipVetoEvent(params: {
 /**
  * AI Indicator Session ATR & Volatility Analyzer + 4-Session Auto-Generated Rulebook
  * + ADX/DMS 6-TF Synergy Resolver.
+ * Meja 5 acts strictly as a Risk Analyst (`RISK_ADVISORY_ONLY`); Meja 7 holds 100% VETO authority.
  */
-let lastMeja5GuardReportState: {
-  sig: string;
-  reportId: string;
-  reportedToAiAt: string;
-} = {
-  sig: '',
-  reportId: `M5-ATR-INIT`,
-  reportedToAiAt: new Date().toISOString(),
-};
-let forceNextMeja5AtrReport = false;
 
 function computeRollingBaselineAtrM15(
   m15Bars: OhlcBar[] | undefined,
@@ -6197,61 +7236,52 @@ function computeSessionAtrVolatilitySynergy(params: {
   let aiAckSummary = `AI Indikator (Pemegang VETO): Status AMAN (${rollingRatio.toFixed(2)}x · Spread $${FIXED_RISK_SPREAD_USD.toFixed(2)}) — OCO & Ring Squad Intraday M15 diizinkan standar.`;
 
   if (isEmergencyVolatility) {
-    // Meja 5 hanya melapor temuan ekstrem; AI Indikator (Meja 7) yang memutuskan VETO KERAS
+    // Rantai Otoritas Tunggal: Meja 5 murni analis risiko (tanpa mutasi flipVetoThreshold); Meja 7 pemegang VETO tunggal
     guardTier = 'BLOKIR';
-    guardLabel = 'VETO KERAS EKSTREM → KEPUTUSAN DI AI INDIKATOR';
+    guardLabel = 'ANALISA RISIKO EKSTREM M5 → VETO TUNGGAL MEJA 7';
     ocoAdjustment = {
       action: 'BLOCK_ENTRY',
       extraOcoMult: 1.22,
       extraSlMult: 1.18,
-      flipVetoDelta: -6,
-      summary: `Laporan M5 → AI Indikator: ATR M15 $${safeAtrM15.toFixed(2)} (${rollingRatio.toFixed(2)}x baseline) melewati batas VETO Keras $${adaptiveCeilingUsd.toFixed(2)} — AI Indikator menerapkan VETO KERAS OCO & FLIP.`,
+      flipVetoDelta: 0,
+      summary: `Analisa Risiko M5 → Meja 7: ATR M15 $${safeAtrM15.toFixed(2)} (${rollingRatio.toFixed(2)}x baseline) melewati ambang $${adaptiveCeilingUsd.toFixed(2)} — VETO TUNGGAL diputuskan oleh Meja 7.`,
     };
     ringSquadAdjustment = {
       action: 'VETO_ENTRY',
       extraMinConfluenceScore: 12,
       requireOteZone: true,
-      summary: `Laporan M5 → AI Indikator: lonjakan ekstrem (${rollingRatio.toFixed(2)}x · $${safeAtrM15.toFixed(2)} > batas/1.8x baseline) — AI Indikator menerapkan VETO KERAS entry baru Ring Squad.`,
+      summary: `Analisa Risiko M5 → Meja 7: lonjakan ekstrem (${rollingRatio.toFixed(2)}x · $${safeAtrM15.toFixed(2)} > batas/1.8x baseline) — Meja 7 menerapkan VETO TUNGGAL entry baru Ring Squad.`,
     };
-    aiAckSummary = `AI Indikator (VETO KERAS): ATR M15 $${safeAtrM15.toFixed(2)} (${rollingRatio.toFixed(2)}x vs batas $${adaptiveCeilingUsd.toFixed(2)}) — entry baru ditahan sampai volatilitas mereda.`;
+    aiAckSummary = `AI Indikator Meja 7 (VETO TUNGGAL): ATR M15 $${safeAtrM15.toFixed(2)} (${rollingRatio.toFixed(2)}x vs batas $${adaptiveCeilingUsd.toFixed(2)}) — entry baru ditahan sampai volatilitas mereda.`;
   } else if (isWaspadaVolatility) {
-    // Status WASPADA: perketat syarat konfluensi TANPA langsung mem-VETO semua entry
+    // Status WASPADA: Meja 5 memberi saran risiko tanpa double-penalty terhadap threshold VETO Meja 7
     guardTier = 'WASPADA';
-    guardLabel = 'WASPADA (PERKETAT KONFLUENSI · TANPA BLOKIR PENUH)';
+    guardLabel = 'WASPADA (ANALISA RISIKO M5 · KENDALI MEJA 7)';
     ocoAdjustment = {
       action: 'ADJUST_WIDEN',
       extraOcoMult: 1.12,
       extraSlMult: 1.1,
-      flipVetoDelta: -3,
-      summary: `Catatan M5 → AI Indikator: ATR M15 $${safeAtrM15.toFixed(2)} (${rollingRatio.toFixed(2)}x baseline · batas VETO Keras $${adaptiveCeilingUsd.toFixed(2)}) — OCO tetap aktif dengan jarak +12% & SL +10%.`,
+      flipVetoDelta: 0,
+      summary: `Catatan Risiko M5 → Meja 7: ATR M15 $${safeAtrM15.toFixed(2)} (${rollingRatio.toFixed(2)}x baseline · batas $${adaptiveCeilingUsd.toFixed(2)}) — OCO tetap aktif dengan jarak +12% & SL +10%.`,
     };
     ringSquadAdjustment = {
       action: 'TIGHTEN_OTE_SCORE',
       extraMinConfluenceScore: 6,
       requireOteZone: false,
-      summary: `Status WASPADA AI Indikator (${rollingRatio.toFixed(2)}x): konfluensi Ring Squad diperketat +6 pts & disiplin zona OTE (SL Dinamis RR 1:2 tetap dievaluasi tanpa blokir penuh).`,
+      summary: `Status WASPADA AI Indikator Meja 7 (${rollingRatio.toFixed(2)}x): konfluensi Ring Squad diperketat +6 pts & disiplin zona OTE (SL Dinamis RR 1:2 tetap dievaluasi tanpa blokir penuh).`,
     };
-    aiAckSummary = `AI Indikator (WASPADA TERUKUR): Entry OCO & Ring Squad tetap dibuka dengan pengetatan adaptif (+12% OCO / +10% SL · Ring +6 skor).`;
+    aiAckSummary = `AI Indikator Meja 7 (WASPADA TERUKUR): Entry OCO & Ring Squad tetap dibuka dengan pengetatan adaptif (+12% OCO / +10% SL · Ring +6 skor).`;
   }
 
-  // Penyesuaian ambang VETO FLIP ringan saja agar tidak terjadi triple-penalty saat Pilar 1 sudah menghitung ATR
-  activeRule.flipVetoThreshold = Math.max(
-    56,
-    activeRule.flipVetoThreshold + ocoAdjustment.flipVetoDelta
-  );
+  // Zero Double-Veto / Zero Double-Penalty: Meja 5 TIDAK memutasi activeRule.flipVetoThreshold;
+  // Pilar 1 di Meja 7 mengevaluasi risiko ATR secara tunggal dari data mentah Meja 5.
 
-  // Track Meja 5 -> Meja 7 report transitions for 3D relay & deduplicated CCTV logs
+  // Track Meja 5 -> Meja 7 report transitions atomically via TypedStateMap
   const reportSig = `${guardTier}|${activeProfileKey}|${kzMeta.killzoneActive ? 'KZ' : 'STD'}|${Math.round(adaptiveCeilingUsd * 2) / 2}`;
-  const shouldEmitNewReport =
-    forceMeja5Report || forceNextMeja5AtrReport || reportSig !== lastMeja5GuardReportState.sig;
-  if (shouldEmitNewReport) {
-    forceNextMeja5AtrReport = false;
-    lastMeja5GuardReportState = {
-      sig: reportSig,
-      reportId: `M5-ATR-${Date.now()}`,
-      reportedToAiAt: new Date().toISOString(),
-    };
-  }
+  const { record: committedMeja5Report } = runtimeStateStore.evaluateAndCommitMeja5Report({
+    reportSig,
+    forceReport: forceMeja5Report,
+  });
 
   const tierReportTag = guardTier === 'BLOKIR' ? 'DARURAT EKSTREM' : guardTier === 'WASPADA' ? 'WASPADA/CATATAN' : 'NORMAL';
   const reportSummary = `Analisa Meja 5 → AI Indikator [${tierReportTag}]: ATR M15 $${safeAtrM15.toFixed(2)} vs Batas Darurat $${adaptiveCeilingUsd.toFixed(2)} (${activeProfileKey}${kzMeta.killzoneActive ? ' Killzone' : ''} · Rolling ${rollingRatio.toFixed(2)}x dari baseline $${rollingBaselineAtrM15.toFixed(2)} · Spread Tetap $${FIXED_RISK_SPREAD_USD.toFixed(2)}${shortTermCalmed ? ' · M5/M1 Stabil' : ''}).`;
@@ -6274,8 +7304,8 @@ function computeSessionAtrVolatilitySynergy(params: {
     adaptiveCeilingUsd,
     waspadaThresholdUsd,
     utilizationPct,
-    reportId: lastMeja5GuardReportState.reportId,
-    reportedToAiAt: lastMeja5GuardReportState.reportedToAiAt,
+    reportId: committedMeja5Report.reportId,
+    reportedToAiAt: committedMeja5Report.reportedToAiAt,
     reportSummary,
     aiAckSummary,
     ocoAdjustment,
@@ -6388,6 +7418,8 @@ function computeSessionAtrVolatilitySynergy(params: {
     activeRule,
     sessionRules,
     meja5AtrGuard,
+    meja5AuthorityRole: 'RISK_ADVISORY_ONLY',
+    vetoAuthority: 'MEJA_7_AI_INDICATOR',
     syncedAt: new Date().toISOString(),
   };
 }
@@ -6462,6 +7494,11 @@ function evaluateFlipDangerVeto(params: {
   synergy?: AtrVolatilitySynergySnapshot;
   sessionClock?: GlobalSessionClockSnapshot;
   opposingWallPenalty?: number;
+  overrideGateQualified?: boolean;
+  auditorVerdict?: ProactiveFlipScoutVerdict;
+  exhaustionScore?: number;
+  htfContext?: HtfContextGuardSnapshot | null;
+  reverseTrailingActive?: boolean;
 }): FlipVetoAssessment {
   const {
     proposedDirection,
@@ -6472,10 +7509,50 @@ function evaluateFlipDangerVeto(params: {
     synergy,
     sessionClock,
     opposingWallPenalty = 0,
+    overrideGateQualified = false,
+    auditorVerdict,
+    exhaustionScore,
+    htfContext,
+    reverseTrailingActive = DEFAULT_REVERSE_TRAILING_ACTIVE,
   } = params;
+
+  if (reverseTrailingActive) {
+    return {
+      isVetoed: false,
+      dangerScore: 0,
+      vetoThreshold: synergy?.activeRule?.flipVetoThreshold ?? 60,
+      hardVetoTriggered: false,
+      hardVetoCode: 'NONE',
+      pillars: {
+        atrVolatilityRisk: 0,
+        counterAdxDmsRisk: 0,
+        sessionRisk: 0,
+      },
+      reasons: ['FLIP dinonaktifkan. Reversal ditangani oleh Reverse Trailing (Meja 2/3).'],
+      shortHeadline: 'HELD · Reverse Trailing Aktif (Meja 2/3)',
+      proposedDirection: 'NONE',
+      evaluatedAt: new Date().toISOString(),
+    };
+  }
+
+  const effectiveExhaustionScore = Number.isFinite(Number(exhaustionScore))
+    ? Number(exhaustionScore)
+    : pullbackReversal.exhaustionScore;
+  const isOverrideRequest = Boolean(overrideGateQualified || auditorVerdict === 'OVERRIDE_REQUEST');
 
   const activeRule = synergy?.activeRule;
   const vetoThreshold = activeRule?.flipVetoThreshold ?? 60;
+  const proposedBiasForReversal: DmsBias =
+    proposedDirection === 'BUY' ? 'BULLISH' : proposedDirection === 'SELL' ? 'BEARISH' : 'CHOPPY';
+  const reversalDirMatchesFlip =
+    proposedBiasForReversal !== 'CHOPPY' &&
+    pullbackReversal.reversalDirection === proposedBiasForReversal;
+  const reversalAlertOverrideActive = Boolean(
+    effectiveExhaustionScore >= 75 && proposedDirection !== 'NONE' && reversalDirMatchesFlip
+  );
+  const effectiveVetoThreshold = reversalAlertOverrideActive
+    ? Math.max(vetoThreshold, 75)
+    : vetoThreshold;
   const reasons: string[] = [];
 
   // Pillar 1: ATR & Volatility Risk (0–100) — pakai data analisa Meja 5 + Spread Tetap $0.22 tanpa penalti ganda
@@ -6551,9 +7628,9 @@ function evaluateFlipDangerVeto(params: {
       counterAdxDmsRisk += 12;
     }
     // Relief if macro trend is genuinely exhausted or structure already broke
-    if (pullbackReversal.exhaustionScore >= 58) {
+    if (effectiveExhaustionScore >= 58) {
       counterAdxDmsRisk -= 18;
-    } else if (pullbackReversal.exhaustionScore < 38 && h4Opposes && h1Opposes) {
+    } else if (effectiveExhaustionScore < 38 && h4Opposes && h1Opposes) {
       counterAdxDmsRisk += 8;
     }
     if (pullbackReversal.protectedLevelBreached) {
@@ -6561,6 +7638,19 @@ function evaluateFlipDangerVeto(params: {
     }
     if (downTopScore >= minRequiredScore + 18) {
       counterAdxDmsRisk -= 8;
+    }
+    // Reversal Alert >= 75 searah FLIP (Meja 7): diskon Pillar 2 -25 pts & naikkan ambang VETO minimal ke 75
+    if (reversalAlertOverrideActive) {
+      counterAdxDmsRisk = Math.max(0, counterAdxDmsRisk - 25);
+      reasons.push(
+        `Reversal Alert Tinggi (${effectiveExhaustionScore}/100) searah ${proposedDirection} → Diskon Pillar 2 -25 pts & Ambang VETO ${effectiveVetoThreshold}`
+      );
+    } else if (isOverrideRequest && effectiveExhaustionScore > 50) {
+      // Override Gate Pillar 2 Discount (Meja 7): berikan diskon proporsional -20 poin saat Meja 4 lolos OVERRIDE_REQUEST dengan kelelahan tren lama terkonfirmasi
+      counterAdxDmsRisk = Math.max(0, counterAdxDmsRisk - 20);
+      reasons.push(
+        `Override Gate Aktif: Down-Top ${downTopScore} + Exhaustion ${effectiveExhaustionScore} (Diskon Pillar 2 -20 pts)`
+      );
     }
   } else {
     // Live standby baseline: reflects how dangerous counter-trend flipping would be right now
@@ -6575,7 +7665,7 @@ function evaluateFlipDangerVeto(params: {
 
   if (proposedBias !== 'CHOPPY' && counterAdxDmsRisk >= 64) {
     reasons.push(
-      `Melawan tren kuat ADX/DMS H4/H1 (${topDown.momentumPhase} · ADX 6-TF ${(topDown.adxBlended6Tf ?? 0).toFixed(1)} · Exhaustion ${pullbackReversal.exhaustionScore}%)`
+      `Melawan tren kuat ADX/DMS H4/H1 (${topDown.momentumPhase} · ADX 6-TF ${(topDown.adxBlended6Tf ?? 0).toFixed(1)} · Exhaustion ${effectiveExhaustionScore}%)`
     );
   }
 
@@ -6598,6 +7688,31 @@ function evaluateFlipDangerVeto(params: {
   if (synergy && synergy.spikeBarCount >= 2) {
     sessionRisk += 14;
   }
+
+  // Revisi Kritis #2 + Pelonggaran HTF ADX > 45: Interaksi MN Block (ADX > 45) dengan FLIP Override Gate
+  let htfMonthlyHardBlock = false;
+  if (
+    proposedDirection !== 'NONE' &&
+    htfContext &&
+    htfContext.monthlyBias !== 'CHOPPY' &&
+    htfContext.monthlyAdx > 45
+  ) {
+    const opposesMonthly =
+      (proposedDirection === 'BUY' && htfContext.monthlyBias === 'BEARISH') ||
+      (proposedDirection === 'SELL' && htfContext.monthlyBias === 'BULLISH');
+    if (opposesMonthly && isOverrideRequest) {
+      sessionRisk += 30;
+      reasons.push(
+        `Melawan Tren MN Kuat (${htfContext.monthlyBias} ADX ${htfContext.monthlyAdx.toFixed(1)}) - Penalti +30 pts (Mode Sniper)`
+      );
+    } else if (opposesMonthly) {
+      htfMonthlyHardBlock = true;
+      reasons.push(
+        `HTF Context Block: FLIP ${proposedDirection} melawan tren Monthly kuat (${htfContext.monthlyBias} ADX ${htfContext.monthlyAdx.toFixed(1)} > 45) tanpa Override Gate`
+      );
+    }
+  }
+
   sessionRisk = Math.max(0, Math.min(100, Math.round(sessionRisk)));
 
   if (sessionRisk >= 64) {
@@ -6613,7 +7728,9 @@ function evaluateFlipDangerVeto(params: {
 
   let hardVetoCode: FlipVetoAssessment['hardVetoCode'] = 'NONE';
   if (proposedDirection !== 'NONE') {
-    if (synergy?.blocksNewEntry && synergy?.volatilityRegime === 'EXTREME_SPIKE') {
+    if (htfMonthlyHardBlock) {
+      hardVetoCode = 'HTF_MONTHLY_BLOCK';
+    } else if (synergy?.blocksNewEntry && synergy?.volatilityRegime === 'EXTREME_SPIKE') {
       hardVetoCode = 'EXTREME_ATR_SPIKE';
     } else if (
       synergy?.blocksNewEntry &&
@@ -6634,33 +7751,35 @@ function evaluateFlipDangerVeto(params: {
 
   const hardVetoTriggered = hardVetoCode !== 'NONE';
   const isVetoed =
-    proposedDirection !== 'NONE' && (hardVetoTriggered || dangerScore >= vetoThreshold);
+    proposedDirection !== 'NONE' && (hardVetoTriggered || dangerScore >= effectiveVetoThreshold);
 
   if (isVetoed && reasons.length === 0) {
     reasons.push(
-      `Skor bahaya gabungan 3 pilar (${dangerScore}/100) melampaui batas aman sesi ${profileKey} (${vetoThreshold})`
+      `Skor bahaya gabungan 3 pilar (${dangerScore}/100) melampaui batas aman sesi ${profileKey} (${effectiveVetoThreshold})`
     );
   }
 
   const shortHeadline =
     proposedDirection === 'NONE'
-      ? `Siaga Audit VETO · Risiko Saat Ini ${dangerScore}/${vetoThreshold}`
+      ? `Siaga Audit VETO · Risiko Saat Ini ${dangerScore}/${effectiveVetoThreshold}`
       : isVetoed
-        ? hardVetoCode === 'EXTREME_ATR_SPIKE'
-          ? `VETO FLIP ${proposedDirection}: ATR Spike Ekstrem`
-          : hardVetoCode === 'DEAD_MARKET_ATR'
-            ? `VETO FLIP ${proposedDirection}: Dead Market (${profileKey})`
-            : hardVetoCode === 'COUNTER_STRONG_ADX_EXPANSION'
-              ? `VETO FLIP ${proposedDirection}: Lawan Ekspansi ADX/DMS`
-              : hardVetoCode === 'SESSION_WHIPSAW_RISK'
-                ? `VETO FLIP ${proposedDirection}: Whipsaw Sesi ${profileKey}`
-                : `VETO FLIP ${proposedDirection}: Bahaya 3-Pilar (${dangerScore}/${vetoThreshold})`
-        : `FLIP ${proposedDirection} AMAN LOLOS AUDIT (${dangerScore}/${vetoThreshold})`;
+        ? hardVetoCode === 'HTF_MONTHLY_BLOCK'
+          ? `VETO FLIP ${proposedDirection}: HTF Context Block (MN ADX > 45)`
+          : hardVetoCode === 'EXTREME_ATR_SPIKE'
+            ? `VETO FLIP ${proposedDirection}: ATR Spike Ekstrem`
+            : hardVetoCode === 'DEAD_MARKET_ATR'
+              ? `VETO FLIP ${proposedDirection}: Dead Market (${profileKey})`
+              : hardVetoCode === 'COUNTER_STRONG_ADX_EXPANSION'
+                ? `VETO FLIP ${proposedDirection}: Lawan Ekspansi ADX/DMS`
+                : hardVetoCode === 'SESSION_WHIPSAW_RISK'
+                  ? `VETO FLIP ${proposedDirection}: Whipsaw Sesi ${profileKey}`
+                  : `VETO FLIP ${proposedDirection}: Bahaya 3-Pilar (${dangerScore}/${effectiveVetoThreshold})`
+        : `FLIP ${proposedDirection} AMAN LOLOS AUDIT (${dangerScore}/${effectiveVetoThreshold})`;
 
   return {
     isVetoed,
     dangerScore,
-    vetoThreshold,
+    vetoThreshold: effectiveVetoThreshold,
     hardVetoTriggered,
     hardVetoCode,
     pillars: {
@@ -6686,7 +7805,91 @@ function computeDownTopFlipSnapshot(params: {
   forcedTargetBias?: 'BULLISH' | 'BEARISH';
   atrVolatilitySynergy?: AtrVolatilitySynergySnapshot;
   sessionClock?: GlobalSessionClockSnapshot;
+  htfContext?: HtfContextGuardSnapshot | null;
+  reverseTrailingActive?: boolean;
 }): DownTopFlipSnapshot {
+  const isReverseTrailingHeld = params.reverseTrailingActive ?? DEFAULT_REVERSE_TRAILING_ACTIVE;
+  if (isReverseTrailingHeld) {
+    const heldReason = 'FLIP dinonaktifkan. Reversal ditangani oleh Reverse Trailing (Meja 2/3).';
+    const topDownBiasBeforeOverride: EffectiveDirectionalBias =
+      params.effectiveBias ?? params.topDown.effectiveBias ?? 'HOLD';
+    const heldOrder: Array<{ tf: TopDownTimeframeKey; weight: number }> = [
+      { tf: 'M1', weight: 32 },
+      { tf: 'M5', weight: 30 },
+      { tf: 'M15', weight: 20 },
+      { tf: 'M30', weight: 8 },
+      { tf: 'H1', weight: 6 },
+      { tf: 'H4', weight: 4 },
+    ];
+    const byTfHeld = new Map(params.topDown.timeframes.map((t) => [t.tf, t]));
+    const heldSteps: DownTopFlipStep[] = heldOrder.map((cfg, idx) => {
+      const snap = byTfHeld.get(cfg.tf);
+      const plusDi = snap?.plusDi ?? 20;
+      const minusDi = snap?.minusDi ?? 20;
+      const diDiff = snap?.diDiff ?? Math.abs(plusDi - minusDi);
+      const dmsBias: DmsBias =
+        snap?.dmsBias ?? (diDiff < 1.4 ? 'CHOPPY' : plusDi > minusDi ? 'BULLISH' : 'BEARISH');
+      return {
+        tf: cfg.tf,
+        orderIndex: idx + 1,
+        adx: Number((snap?.adx ?? 18).toFixed(1)),
+        adxSlope: Number((snap?.adxSlope ?? 0).toFixed(2)),
+        plusDi: Number(plusDi.toFixed(1)),
+        minusDi: Number(minusDi.toFixed(1)),
+        diDiff: Number(diDiff.toFixed(1)),
+        dmsBias,
+        weight: cfg.weight,
+        earnedScore: 0,
+        ignitionPassed: false,
+      };
+    });
+    const minReqHeld = Math.max(55, Math.min(62, Math.round(params.minRequiredScore || 60)));
+    const heldVeto = evaluateFlipDangerVeto({
+      proposedDirection: 'NONE',
+      downTopScore: 0,
+      minRequiredScore: minReqHeld,
+      topDown: params.topDown,
+      pullbackReversal: params.pullbackReversal,
+      synergy: params.atrVolatilitySynergy,
+      sessionClock: params.sessionClock,
+      reverseTrailingActive: true,
+    });
+    return {
+      steps: heldSteps,
+      downTopScore: 0,
+      minRequiredScore: minReqHeld,
+      downTopBias: 'CHOPPY',
+      macroReferenceBias:
+        topDownBiasBeforeOverride === 'BULLISH' || topDownBiasBeforeOverride === 'BEARISH'
+          ? topDownBiasBeforeOverride
+          : 'CHOPPY',
+      counterTargetBias: 'CHOPPY',
+      flipQualificationPath: 'NONE',
+      alignedLowerTfCount: 0,
+      microIgnitionActive: false,
+      opposingWallPenalty: 0,
+      structureTrigger: 'NONE',
+      structureTriggerDetail: heldReason,
+      flipAllowedDirection: 'NONE',
+      flipReady: false,
+      summaryLabel: 'MEJA 4 FLIP HELD · REVERSE TRAILING AKTIF (M2/M3)',
+      reason: heldReason,
+      proactiveScout: {
+        proactiveMode: 'STANDBY',
+        proactiveTriggered: false,
+        targetDirection: 'NONE',
+        targetBias: 'HOLD',
+        topDownBiasBeforeOverride,
+        overridesTopDown6Tf: false,
+        overrideGateQualified: false,
+        auditorVerdict: 'HELD',
+        auditorReason: heldReason,
+        triggerEvidence: heldReason,
+        vetoAssessment: heldVeto,
+      },
+    };
+  }
+
   // Bobot true Bottom-Up Counter-Trend: 82% di TF bawah (M1 32% + M5 30% + M15 20%) dan 18% konfirmasi atas (M30/H1/H4)
   // agar reversal counter-trend M1+M5 (+ CHoCH/MSS atau Liquidity Sweep) melawan H4/H1/M30 mampu melampaui ambang 55..62.
   const bottomUpOrder: Array<{ tf: TopDownTimeframeKey; weight: number; minAdx: number; minDiff: number }> = [
@@ -6922,9 +8125,20 @@ function computeDownTopFlipSnapshot(params: {
     alignedLowerTfCount === 1 && m1Ignited && microIgnitionActive && deepPullbackEvidence ? 16 : 0;
   downTopScore = Math.min(100, Math.round(downTopScore + structureConfluenceBonus + deepPullbackCredit));
 
-  // Keep minRequiredScore strictly in [55..62] (patuh firestore.rules >= 55 && <= 90, max 64 dengan penalti zona FRESH)
-  const baseMinReq = Math.max(55, Math.min(62, Math.round(params.minRequiredScore || 56)));
-  const minReq = Math.min(64, baseMinReq + opposingWallPenalty);
+  // Keep minRequiredScore strictly in [55..62] (default Sniper 60) + HTF Counter-Daily (+10) / Warm-Up (+5) bonus (max 74)
+  const baseMinReq = Math.max(55, Math.min(62, Math.round(params.minRequiredScore || 60)));
+  const htfDailyCounterBonus =
+    params.htfContext &&
+    counterTargetBias !== 'CHOPPY' &&
+    params.htfContext.dailyBias !== 'CHOPPY' &&
+    params.htfContext.dailyBias !== counterTargetBias
+      ? 10
+      : 0;
+  const htfWarmUpBonus =
+    params.htfContext && params.htfContext.contextLabel.startsWith('HTF WARM-UP')
+      ? Math.max(0, params.htfContext.minScoreBonus)
+      : 0;
+  const minReq = Math.min(74, baseMinReq + opposingWallPenalty + htfDailyCounterBonus + htfWarmUpBonus);
 
   // Dua jalur kelayakan terukur: Reversal Penuh (>=2 TF bawah berbalik) ATAU Pullback Dalam Terkonfirmasi
   const fullReversalQualified =
@@ -6945,11 +8159,79 @@ function computeDownTopFlipSnapshot(params: {
   const rawFlipQualified = fullReversalQualified || deepPullbackQualified;
   const proposedDownTopBias: EffectiveDirectionalBias =
     downTopBias === 'BULLISH' ? 'BULLISH' : downTopBias === 'BEARISH' ? 'BEARISH' : 'HOLD';
-  // ATURAN WAJIB: FLIP Tim OCO DILARANG MELAWAN BIAS AKTIF TIM OCO (Blokir total jika lawan Bias atau Bias masih HOLD)
-  const flipOpposesActiveBias =
-    rawFlipQualified &&
+  // MACRO SUPREMACY (H4/H1 is King):
+  // Jika rata-rata ADX(H4+H1) >= 25 dan FLIP melawan bias Makro H4/H1, perketat Override Gate menjadi skor >= 82 & exhaustion >= 65.
+  const h4TfMacro = byTf.get('H4');
+  const h1TfMacro = byTf.get('H1');
+  const macroAdxH4 = h4TfMacro?.adx ?? 0;
+  const macroAdxH1 = h1TfMacro?.adx ?? 0;
+  const macroStrength = (macroAdxH4 + macroAdxH1) / 2;
+  const h4MacroDms: DmsBias = h4TfMacro?.dmsBias ?? 'CHOPPY';
+  const h1MacroDms: DmsBias = h1TfMacro?.dmsBias ?? 'CHOPPY';
+  const macroBiasForSupremacy: DmsBias =
+    h4MacroDms !== 'CHOPPY' && h1MacroDms !== 'CHOPPY' && h4MacroDms === h1MacroDms
+      ? h4MacroDms
+      : h4MacroDms !== 'CHOPPY'
+        ? h4MacroDms
+        : h1MacroDms !== 'CHOPPY'
+          ? h1MacroDms
+          : macroReferenceBias;
+  const effectiveFlipTargetForMacro: DmsBias =
+    params.forcedTargetBias ??
+    (proposedDownTopBias !== 'HOLD'
+      ? proposedDownTopBias
+      : counterTargetBias !== 'CHOPPY'
+        ? counterTargetBias
+        : 'CHOPPY');
+  const opposesActiveBias =
+    proposedDownTopBias !== 'HOLD' &&
     (topDownBiasBeforeOverride === 'HOLD' || proposedDownTopBias !== topDownBiasBeforeOverride);
-  const flipReady = rawFlipQualified && !flipOpposesActiveBias;
+  // MODE SNIPER: Saat melawan tren aktif (opposesActiveBias), naikkan syarat Override Gate secara drastis
+  let requiredOverrideDownTopScore = opposesActiveBias ? 82 : 75;
+  let requiredOverrideExhaustionScore = opposesActiveBias ? 65 : 50;
+  let macroSupremacyTightened = false;
+  if (macroStrength >= 25 && effectiveFlipTargetForMacro !== 'CHOPPY' && macroBiasForSupremacy !== 'CHOPPY') {
+    const opposesMacro =
+      (effectiveFlipTargetForMacro === 'BULLISH' && macroBiasForSupremacy === 'BEARISH') ||
+      (effectiveFlipTargetForMacro === 'BEARISH' && macroBiasForSupremacy === 'BULLISH');
+    if (opposesMacro) {
+      requiredOverrideDownTopScore = Math.max(requiredOverrideDownTopScore, 82);
+      requiredOverrideExhaustionScore = Math.max(requiredOverrideExhaustionScore, 65);
+      macroSupremacyTightened = true;
+    }
+  }
+  const macroSupremacyNote = macroSupremacyTightened
+    ? `Makro kuat (ADX ${macroStrength.toFixed(1)}) → Syarat FLIP diperketat (skor ≥82, exhaustion ≥65)`
+    : '';
+  const effectiveStructureDetail = macroSupremacyNote
+    ? `${structureTriggerDetail} · ${macroSupremacyNote}`
+    : structureTriggerDetail;
+
+  // MODE SNIPER RULE 2: FLIP yang melawan tren WAJIB konfirmasi struktur kuat (CHoCH/MSS atau Liquidity Sweep; tolak Exhaustion Pullback lemah)
+  const strongStructureTriggers: Array<DownTopFlipSnapshot['structureTrigger']> = [
+    'BOTH',
+    'CHOCH_MSS',
+    'LIQUIDITY_SWEEP',
+  ];
+  const hasStrongStructure = strongStructureTriggers.includes(structureTrigger);
+
+  // OVERRIDE GATE (Meja 4 -> Meja 7): Sinyal lawan BiasMandate aktif hanya lolos jika memenuhi syarat Mode Sniper:
+  // Score >= 82, Exhaustion >= 65, dan struktur kuat (CHoCH/MSS atau Liquidity Sweep).
+  const flipOpposesActiveBias = rawFlipQualified && opposesActiveBias;
+  const rejectedWeakStructureCounterTrend = Boolean(flipOpposesActiveBias && !hasStrongStructure);
+  const overrideGateQualified = Boolean(
+    flipOpposesActiveBias &&
+      downTopScore >= requiredOverrideDownTopScore &&
+      pb.exhaustionScore >= requiredOverrideExhaustionScore &&
+      structureTrigger !== 'NONE' &&
+      hasStrongStructure
+  );
+  const flipBlockedByBias = flipOpposesActiveBias && !overrideGateQualified;
+  let flipReady = rawFlipQualified && !flipBlockedByBias;
+  if (opposesActiveBias && !hasStrongStructure) {
+    // Batalkan FLIP karena struktur terlalu lemah untuk melawan tren (Mode Sniper)
+    flipReady = false;
+  }
   const flipQualificationPath: 'FULL_REVERSAL' | 'DEEP_PULLBACK' | 'NONE' = !flipReady
     ? 'NONE'
     : fullReversalQualified
@@ -6974,8 +8256,8 @@ function computeDownTopFlipSnapshot(params: {
       ? 'BUY'
       : 'SELL'
     : 'NONE';
-  // Override berlawanan Bias aktif Tim OCO diblokir total
-  const overridesTopDown6Tf = false;
+  // Override berlawanan Bias aktif hanya diizinkan via Override Gate resmi ke Meja 7 (AI Indikator)
+  const overridesTopDown6Tf = Boolean(overrideGateQualified && flipReady);
   const bracketLabel =
     targetBias === 'BULLISH'
       ? 'BUY LIMIT + BUY STOP'
@@ -6990,29 +8272,42 @@ function computeDownTopFlipSnapshot(params: {
   const pathLabel =
     flipQualificationPath === 'DEEP_PULLBACK' ? 'PULLBACK DALAM' : 'DOWN-TOP M1–M15';
 
-  const summaryLabel = flipOpposesActiveBias
-    ? `BLOKIR FLIP LAWAN BIAS · ${proposedDownTopBias} ≠ BIAS AKTIF ${topDownBiasBeforeOverride}`
-    : flipReady
-      ? `DOWN-TOP FLIP ${downTopBias === 'BULLISH' ? 'BUY' : 'SELL'} SEARAH BIAS (${downTopScore}/${minReq} · ${structureTrigger})`
-      : `DOWN-TOP M1→H4 STANDBY (${downTopScore}/${minReq} · Bias ${downTopBias} · Trigger ${structureTrigger})`;
+  const summaryLabel = rejectedWeakStructureCounterTrend
+    ? `FLIP SNIPER DITAHAN · STRUKTUR LEMAH (${structureTrigger})`
+    : flipBlockedByBias
+      ? `FLIP SNIPER DITAHAN · ${proposedDownTopBias} ≠ BIAS AKTIF ${topDownBiasBeforeOverride}`
+      : overrideGateQualified
+        ? `OVERRIDE_REQUEST FLIP ${downTopBias === 'BULLISH' ? 'BUY' : 'SELL'} (${downTopScore}/${minReq} · Exhaustion ${pb.exhaustionScore}% · ${structureTrigger})`
+        : flipReady
+          ? `DOWN-TOP FLIP ${downTopBias === 'BULLISH' ? 'BUY' : 'SELL'} SEARAH BIAS (${downTopScore}/${minReq} · ${structureTrigger})`
+          : `DOWN-TOP M1→H4 STANDBY (${downTopScore}/${minReq} · Bias ${downTopBias} · Trigger ${structureTrigger})`;
 
-  const reason = flipOpposesActiveBias
-    ? `[BLOKIR FLIP LAWAN BIAS] Sinyal Down-Top ${proposedDownTopBias} (${downTopScore}/${minReq}) DIBLOKIR TOTAL karena berlawanan dengan Bias aktif Tim OCO (${topDownBiasBeforeOverride}). FLIP Tim OCO hanya diizinkan searah Bias aktif.`
-    : flipReady
-      ? `Skor Down-Top M1–M15 (${downTopScore}/${minReq}) searah Bias aktif Tim OCO (${targetBias} · ${structureTriggerDetail}) → Lapor ke Meja 7 (AI Indikator) untuk otorisasi ${bracketLabel}`
-      : counterTargetBias === 'CHOPPY'
-        ? 'Down-Top M1→M15 masih CHOPPY — tunggu arah impuls & struktur jelas searah Bias Tim OCO'
-        : alignedLowerTfCount === 0
-          ? `${counterPrefix}: belum ada ignisi ${counterTargetBias} di M1/M5/M15 — standby memantau ${bracketLabel}`
-          : !m1Ignited
-            ? `${counterPrefix}: M1 (${m1Step?.dmsBias ?? 'CHOPPY'} ADX ${m1Step?.adx.toFixed(1) ?? '0'}) belum konfirmasi ignisi ${counterTargetBias} — tunggu konfirmasi M1`
-            : !microIgnitionActive
-              ? `${counterPrefix}: momentum mikro M1→M5 melandai (slope <= -0.15) — tunggu akselerasi mikro aktif`
-              : structureTrigger === 'NONE'
-                ? `${counterPrefix}: Down-Top M1–M15 sudah ${alignedLowerTfCount}/3 (${downTopScore}/${minReq}), menunggu CHoCH/MSS ${counterTargetBias}, Liquidity Sweep ${counterTargetBias === 'BULLISH' ? 'SSL' : 'BSL'}, atau Exhaustion Pullback ADX/DMS`
-                : alignedLowerTfCount < 2 && !deepPullbackEvidence
-                  ? `${counterPrefix}: baru ${alignedLowerTfCount}/3 TF bawah searah — butuh ≥2/3 TF M1–M15 atau Exhaustion Pullback ≥58 + konfirmasi struktur`
-                  : `${counterPrefix}: skor Down-Top ${downTopScore}/100 belum mencapai ambang ${minReq}${opposingWallPenalty > 0 ? ` (penalti zona ${opposingWallZone?.kind} FRESH +${opposingWallPenalty})` : ''}`;
+  const overrideThresholdDesc =
+    opposesActiveBias || macroSupremacyTightened
+      ? `Score ≥82, Exhaustion ≥65${macroSupremacyTightened ? ` (Makro ADX ${macroStrength.toFixed(1)} kuat)` : ' (Mode Sniper)'}, CHoCH/MSS atau Sweep`
+      : 'Score ≥ 75, Exhaustion ≥ 50, CHoCH/Sweep valid';
+
+  const reason = rejectedWeakStructureCounterTrend
+    ? `[FLIP SNIPER] Ditolak: Melawan tren tapi struktur lemah (${structureTrigger}). Wajib CHoCH/MSS atau Sweep.`
+    : flipBlockedByBias
+      ? `[FLIP SNIPER] Ditolak: Sinyal Down-Top ${proposedDownTopBias} (${downTopScore}/${minReq} · Exhaustion ${pb.exhaustionScore}%) melawan Bias aktif Tim OCO (${topDownBiasBeforeOverride}) & belum memenuhi Override Gate (wajib ${overrideThresholdDesc}).${macroSupremacyNote ? ` ${macroSupremacyNote}.` : ''}`
+      : overrideGateQualified
+        ? `[OVERRIDE_REQUEST → MEJA 7] Sinyal Down-Top ${proposedDownTopBias} (${downTopScore}/${minReq} · Exhaustion ${pb.exhaustionScore}% · ${effectiveStructureDetail}) lolos Override Gate Mode Sniper melawan Bias aktif (${topDownBiasBeforeOverride}) → Diajukan ke Meja 7 (AI Indikator) untuk keputusan Pillar 2.`
+        : flipReady
+          ? `Skor Down-Top M1–M15 (${downTopScore}/${minReq}) searah Bias aktif Tim OCO (${targetBias} · ${effectiveStructureDetail}) → Lapor ke Meja 7 (AI Indikator) untuk otorisasi ${bracketLabel}`
+          : counterTargetBias === 'CHOPPY'
+            ? 'Down-Top M1→M15 masih CHOPPY — tunggu arah impuls & struktur jelas searah Bias Tim OCO'
+            : alignedLowerTfCount === 0
+              ? `${counterPrefix}: belum ada ignisi ${counterTargetBias} di M1/M5/M15 — standby memantau ${bracketLabel}`
+              : !m1Ignited
+                ? `${counterPrefix}: M1 (${m1Step?.dmsBias ?? 'CHOPPY'} ADX ${m1Step?.adx.toFixed(1) ?? '0'}) belum konfirmasi ignisi ${counterTargetBias} — tunggu konfirmasi M1`
+                : !microIgnitionActive
+                  ? `${counterPrefix}: momentum mikro M1→M5 melandai (slope <= -0.15) — tunggu akselerasi mikro aktif`
+                  : structureTrigger === 'NONE'
+                    ? `${counterPrefix}: Down-Top M1–M15 sudah ${alignedLowerTfCount}/3 (${downTopScore}/${minReq}), menunggu CHoCH/MSS ${counterTargetBias}, Liquidity Sweep ${counterTargetBias === 'BULLISH' ? 'SSL' : 'BSL'}, atau Exhaustion Pullback ADX/DMS`
+                    : alignedLowerTfCount < 2 && !deepPullbackEvidence
+                      ? `${counterPrefix}: baru ${alignedLowerTfCount}/3 TF bawah searah — butuh ≥2/3 TF M1–M15 atau Exhaustion Pullback ≥58 + konfirmasi struktur`
+                      : `${counterPrefix}: skor Down-Top ${downTopScore}/100 belum mencapai ambang ${minReq}${opposingWallPenalty > 0 ? ` (penalti zona ${opposingWallZone?.kind} FRESH +${opposingWallPenalty})` : ''}`;
 
   const proactiveMode: 'REVERSAL' | 'PULLBACK' | 'STANDBY' = !flipReady
     ? 'STANDBY'
@@ -7030,6 +8325,10 @@ function computeDownTopFlipSnapshot(params: {
     synergy: params.atrVolatilitySynergy,
     sessionClock: params.sessionClock,
     opposingWallPenalty,
+    overrideGateQualified,
+    auditorVerdict: overrideGateQualified ? 'OVERRIDE_REQUEST' : undefined,
+    exhaustionScore: pb.exhaustionScore,
+    htfContext: params.htfContext ?? null,
   });
 
   const isFlipVetoedPreview = Boolean(flipReady && vetoAssessment.isVetoed);
@@ -7049,18 +8348,23 @@ function computeDownTopFlipSnapshot(params: {
     targetBias,
     topDownBiasBeforeOverride,
     overridesTopDown6Tf,
-    auditorVerdict: flipOpposesActiveBias
+    overrideGateQualified,
+    auditorVerdict: flipBlockedByBias
       ? 'REJECTED_DANGEROUS_FLIP'
       : !flipReady
         ? 'STANDBY'
         : isFlipVetoedPreview
           ? 'REJECTED_DANGEROUS_FLIP'
-          : 'APPROVED_COMMAND_OCO',
+          : overrideGateQualified
+            ? 'OVERRIDE_REQUEST'
+            : 'APPROVED_COMMAND_OCO',
     auditorReason: !flipReady
       ? finalReason
       : isFlipVetoedPreview
         ? finalReason
-        : `Analisa FLIP ${targetBias} searah Bias aktif Tim OCO (${pathLabel} · ${downTopScore}/${minReq}) lolos audit 3-pilar (${vetoAssessment.dangerScore}/${vetoAssessment.vetoThreshold}) → Lapor AI Indikator untuk otorisasi Meja 1 pasang ${bracketLabel}`,
+        : overrideGateQualified
+          ? `[OVERRIDE_REQUEST → MEJA 7] Analisa FLIP ${targetBias} (${pathLabel} · Skor ${downTopScore}/${minReq} · Exhaustion ${pb.exhaustionScore}%) lolos Override Gate & audit Pillar 2 (${vetoAssessment.dangerScore}/${vetoAssessment.vetoThreshold}) → Menunggu otorisasi final APPROVED_OVERRIDE_OCO untuk ${bracketLabel}`
+          : `Analisa FLIP ${targetBias} searah Bias aktif Tim OCO (${pathLabel} · ${downTopScore}/${minReq}) lolos audit 3-pilar (${vetoAssessment.dangerScore}/${vetoAssessment.vetoThreshold}) → Lapor AI Indikator untuk otorisasi Meja 1 pasang ${bracketLabel}`,
     triggerEvidence: structureTriggerDetail,
     vetoAssessment,
   };
@@ -7077,7 +8381,7 @@ function computeDownTopFlipSnapshot(params: {
     microIgnitionActive,
     opposingWallPenalty,
     structureTrigger,
-    structureTriggerDetail,
+    structureTriggerDetail: effectiveStructureDetail,
     flipAllowedDirection,
     flipReady,
     summaryLabel: finalSummaryLabel,
@@ -7389,8 +8693,10 @@ function buildDeskCommandComplianceMatrix(params: {
   const activeOverrideAuthorized = Boolean(
     activePendingConfig &&
       (activePendingConfig.authorizedBy === 'AI_INDICATOR' ||
+        activePendingConfig.authorizedBy === 'REVERSE_TRAIL' ||
         activePendingConfig.origin === 'PROACTIVE_SCOUT_OVERRIDE' ||
-        activePendingConfig.origin === 'NEWS_AI_OVERRIDE')
+        activePendingConfig.origin === 'NEWS_AI_OVERRIDE' ||
+        activePendingConfig.origin === 'REVERSE_TRAIL_OVERRIDE')
   );
   const meja1ApprovedByScout = Boolean(
     teamParams.meja4Flip.flipEnabled &&
@@ -7514,28 +8820,34 @@ function buildDeskCommandComplianceMatrix(params: {
       deskId: 'MEJA_4',
       deskLabel: 'Meja 4 · FLIP & Scout',
       activeCommand: isMeeting
-        ? `Jeda FLIP & Scout 30s hingga rapat selesai (${meetingSession?.remainingSec ?? 0}s)`
-        : meja4FlipCapReached
-          ? `Tahan FLIP baru: batas beruntun ${teamOpsCounters.consecutiveFlipCount}/${teamParams.meja4Flip.maxConsecutiveFlips} tercapai (tunggu reset WIN/BE)`
-          : dt.proactiveScout?.proactiveTriggered
-            ? dt.proactiveScout.overridesTopDown6Tf
-              ? `OVERRIDE 6-TF ${dt.proactiveScout.topDownBiasBeforeOverride} -> FLIP ${dt.proactiveScout.targetBias} (${dt.proactiveScout.proactiveMode}) -> Lapor AI Indikator -> OCO ${dt.proactiveScout.targetDirection}`
-              : `SCOUT ${dt.proactiveScout.proactiveMode} ${dt.proactiveScout.targetBias} -> Lapor AI Indikator -> OCO ${dt.proactiveScout.targetDirection}`
-            : sb?.deskOrders.meja4 || `Down-Top M1→H4 (${dt.downTopScore}/${dt.minRequiredScore}) + ${dt.structureTrigger}`,
+        ? `Jeda 30s hingga rapat selesai (${meetingSession?.remainingSec ?? 0}s)`
+        : DEFAULT_REVERSE_TRAILING_ACTIVE || dt.proactiveScout?.auditorVerdict === 'HELD'
+          ? 'HELD / STANDBY: FLIP dinonaktifkan. Reversal ditangani oleh Reverse Trailing (Meja 2/3)'
+          : meja4FlipCapReached
+            ? `Tahan FLIP baru: batas beruntun ${teamOpsCounters.consecutiveFlipCount}/${teamParams.meja4Flip.maxConsecutiveFlips} tercapai (tunggu reset WIN/BE)`
+            : dt.proactiveScout?.proactiveTriggered
+              ? dt.proactiveScout.overridesTopDown6Tf
+                ? `OVERRIDE 6-TF ${dt.proactiveScout.topDownBiasBeforeOverride} -> FLIP ${dt.proactiveScout.targetBias} (${dt.proactiveScout.proactiveMode}) -> Lapor AI Indikator -> OCO ${dt.proactiveScout.targetDirection}`
+                : `SCOUT ${dt.proactiveScout.proactiveMode} ${dt.proactiveScout.targetBias} -> Lapor AI Indikator -> OCO ${dt.proactiveScout.targetDirection}`
+              : sb?.deskOrders.meja4 || `Down-Top M1→H4 (${dt.downTopScore}/${dt.minRequiredScore}) + ${dt.structureTrigger}`,
       executionStatus: isMeeting
         ? 'PAUSED_MEETING'
-        : !teamParams.meja4Flip.flipEnabled || meja4FlipCapReached
-          ? 'GUARDED'
-          : dt.flipReady
-            ? 'ENFORCED'
-            : 'STANDBY',
+        : DEFAULT_REVERSE_TRAILING_ACTIVE || dt.proactiveScout?.auditorVerdict === 'HELD'
+          ? 'STANDBY'
+          : !teamParams.meja4Flip.flipEnabled || meja4FlipCapReached
+            ? 'GUARDED'
+            : dt.flipReady
+              ? 'ENFORCED'
+              : 'STANDBY',
       evidence: isMeeting
         ? `Kandidat pasca-rapat: ${meetingSession?.pendingFlipDirection ?? 'AUTO'}`
-        : meja4FlipCapReached
-          ? `Guard maxConsecutiveFlips aktif (${teamOpsCounters.consecutiveFlipCount}/${teamParams.meja4Flip.maxConsecutiveFlips}) · Skor ${dt.downTopScore}/${dt.minRequiredScore}`
-          : dt.proactiveScout?.proactiveTriggered
-            ? `${dt.proactiveScout.auditorVerdict} · ${dt.proactiveScout.auditorReason}`
-            : `${dt.summaryLabel}${dt.microIgnitionActive === false ? ' · Ignisi M1→M5 lemah' : ''}`,
+        : DEFAULT_REVERSE_TRAILING_ACTIVE || dt.proactiveScout?.auditorVerdict === 'HELD'
+          ? `HELD · Reverse Trailing (ADX M15 >= ${REVERSE_TRIGGERS_ADX_GATE}) aktif di Meja 2/3`
+          : meja4FlipCapReached
+            ? `Guard maxConsecutiveFlips aktif (${teamOpsCounters.consecutiveFlipCount}/${teamParams.meja4Flip.maxConsecutiveFlips}) · Skor ${dt.downTopScore}/${dt.minRequiredScore}`
+            : dt.proactiveScout?.proactiveTriggered
+              ? `${dt.proactiveScout.auditorVerdict} · ${dt.proactiveScout.auditorReason}`
+              : `${dt.summaryLabel}${dt.microIgnitionActive === false ? ' · Ignisi M1→M5 lemah' : ''}`,
     },
     {
       deskId: 'MEJA_5',
@@ -8981,6 +10293,386 @@ let cachedStructureBars: Record<StructureTimeframeKey, OhlcBar[]> & { atrH1: num
   atrH1: 6.2,
 };
 
+let cachedH4Bars: OhlcBar[] = [];
+let cachedAtrH4 = 12.0;
+
+function buildWarmUpHtfContextGuard(barCount = 0): HtfContextGuardSnapshot {
+  const safeCount = Math.max(0, Math.floor(barCount));
+  return {
+    monthlyBias: 'CHOPPY',
+    monthlyAdx: 0,
+    weeklyKeyLevels: { support: [], resistance: [] },
+    dailyBias: 'CHOPPY',
+    dailyStructure: 'RANGE',
+    allowsLongs: true,
+    allowsShorts: true,
+    lotSizeModifier: 0.75,
+    minScoreBonus: 5,
+    contextLabel:
+      safeCount > 0
+        ? `HTF WARM-UP (Cache ${safeCount} < 40 bars) · Conservative Mode`
+        : 'HTF WARM-UP (Cache < 40 bars) · Conservative Mode',
+  };
+}
+
+/**
+ * Passive HTF Context Filter (MN / W1 / D1) — Zero External API Calls.
+ * Menggunakan Rolling Window Weighted ADX pada cache H4 3-bulan (Revisi Kritis #1),
+ * W1 S/R dengan konfirmasi range > 1.5x ATR H4, D1 BOS/CHoCH konfirmasi 2 candle H4 searah,
+ * serta Conservative Warm-Up Mode (0.75x lot, +5 minScoreBonus) saat cache H4 < 40 bars (Revisi Kritis #3).
+ * PENTING: Tidak mengubah skor 6-TF aktif, TopDownMomentumSummary, ataupun computeDynamicStopOcoParams.
+ */
+function computeHtfContextGuard(params: {
+  h4Bars?: OhlcBar[];
+  spotPrice?: number;
+  effectiveBias?: EffectiveDirectionalBias;
+  atrH4?: number;
+}): HtfContextGuardSnapshot {
+  try {
+    const bars = Array.isArray(params.h4Bars) ? params.h4Bars : cachedH4Bars;
+    if (!Array.isArray(bars) || bars.length < 40) {
+      return buildWarmUpHtfContextGuard(Array.isArray(bars) ? bars.length : 0);
+    }
+
+    const n = bars.length;
+    const spotPrice =
+      typeof params.spotPrice === 'number' && Number.isFinite(params.spotPrice) && params.spotPrice > 0
+        ? params.spotPrice
+        : bars[n - 1].close;
+    const effectiveBias: EffectiveDirectionalBias = params.effectiveBias ?? 'HOLD';
+
+    // 1. Wilder ADX(14) & +DI/-DI pada seri H4 — Rolling Window Weighted ADX untuk MN (30d), W1 (7d), dan D1 (5d)
+    const wilderH4 = computeWilderAdxDmsBarSeries(bars, 14);
+    const settledStart = Math.min(n - 1, 14);
+    const lastTimeSec = bars[n - 1]?.timeSec;
+    const hasValidTimestamps =
+      typeof lastTimeSec === 'number' && Number.isFinite(lastTimeSec) && lastTimeSec > 0;
+
+    const selectRollingIndices = (days: number, maxBars: number, minBars: number): number[] => {
+      const indices: number[] = [];
+      if (hasValidTimestamps) {
+        const cutoffSec = lastTimeSec - days * 86_400;
+        for (let i = settledStart; i < n; i++) {
+          const ts = bars[i]?.timeSec ?? 0;
+          if (ts >= cutoffSec) {
+            indices.push(i);
+          }
+        }
+      }
+      if (indices.length < minBars) {
+        indices.length = 0;
+        const fallbackStart = Math.max(settledStart, n - maxBars);
+        for (let i = fallbackStart; i < n; i++) {
+          indices.push(i);
+        }
+      }
+      return indices.length > maxBars ? indices.slice(-maxBars) : indices;
+    };
+
+    const computeWeightedWindowStats = (indices: number[]) => {
+      let weightedAdxSum = 0;
+      let weightedPlusSum = 0;
+      let weightedMinusSum = 0;
+      let weightTotal = 0;
+      indices.forEach((barIdx, pos) => {
+        const m = wilderH4[barIdx];
+        const weight = pos + 1; // Linear recency weighting across rolling H4 window
+        weightedAdxSum += m.adx * weight;
+        weightedPlusSum += m.plusDi * weight;
+        weightedMinusSum += m.minusDi * weight;
+        weightTotal += weight;
+      });
+      const safeTotal = Math.max(1, weightTotal);
+      const weightedAdx = Number((weightedAdxSum / safeTotal).toFixed(1));
+      const weightedPlusDi = Number((weightedPlusSum / safeTotal).toFixed(1));
+      const weightedMinusDi = Number((weightedMinusSum / safeTotal).toFixed(1));
+      return { weightedAdx, weightedPlusDi, weightedMinusDi };
+    };
+
+    // 1A. Monthly (MN): 30-day rolling window weighted ADX + konsistensi arah >= 20 hari (batas kuat dinaikkan ke ADX > 45; CHOPPY -> 0 & netral)
+    const mnWindowIndices = selectRollingIndices(30, 180, 18);
+    const mnStats = computeWeightedWindowStats(mnWindowIndices);
+
+    const dayBuckets = new Map<string, { plusSum: number; minusSum: number; count: number }>();
+    mnWindowIndices.forEach((barIdx, pos) => {
+      const m = wilderH4[barIdx];
+      const ts = bars[barIdx]?.timeSec;
+      const dayKey =
+        typeof ts === 'number' && Number.isFinite(ts) && ts > 0
+          ? new Date(ts * 1000).toISOString().slice(0, 10)
+          : `D${Math.floor(pos / 6)}`;
+      const bucket = dayBuckets.get(dayKey) ?? { plusSum: 0, minusSum: 0, count: 0 };
+      bucket.plusSum += m.plusDi;
+      bucket.minusSum += m.minusDi;
+      bucket.count += 1;
+      dayBuckets.set(dayKey, bucket);
+    });
+
+    let bullDays = 0;
+    let bearDays = 0;
+    for (const bucket of dayBuckets.values()) {
+      const avgPlus = bucket.plusSum / Math.max(1, bucket.count);
+      const avgMinus = bucket.minusSum / Math.max(1, bucket.count);
+      if (avgPlus > avgMinus + 0.5) bullDays += 1;
+      else if (avgMinus > avgPlus + 0.5) bearDays += 1;
+    }
+
+    let monthlyBias: DmsBias = 'CHOPPY';
+    let monthlyAdx = 0;
+    if (mnStats.weightedAdx > 45 && bullDays >= 20 && bullDays > bearDays) {
+      monthlyBias = 'BULLISH';
+      monthlyAdx = mnStats.weightedAdx;
+    } else if (mnStats.weightedAdx > 45 && bearDays >= 20 && bearDays > bullDays) {
+      monthlyBias = 'BEARISH';
+      monthlyAdx = mnStats.weightedAdx;
+    } else {
+      monthlyBias = 'CHOPPY'; // Netral, jangan blokir entry
+      monthlyAdx = 0; // Reset agar tidak memicu blokir palsu (mis. MN CHOPPY ADX 37.8)
+    }
+
+    // 1B. Weekly (W1): 7-day rolling window weighted ADX/DI bias + swing S/R range > 1.5x ATR H4
+    const w1WindowIndices = selectRollingIndices(7, 42, 12);
+    const w1Stats = computeWeightedWindowStats(w1WindowIndices);
+    const weeklyBias: DmsBias =
+      w1Stats.weightedAdx >= 22 && w1Stats.weightedPlusDi - w1Stats.weightedMinusDi >= 2.0
+        ? 'BULLISH'
+        : w1Stats.weightedAdx >= 22 && w1Stats.weightedMinusDi - w1Stats.weightedPlusDi >= 2.0
+          ? 'BEARISH'
+          : 'CHOPPY';
+
+    // 1C. Daily (D1): 5-day rolling window weighted ADX/DI bias
+    const d1WindowIndices = selectRollingIndices(5, 30, 6);
+    const d1Stats = computeWeightedWindowStats(d1WindowIndices);
+    const d1DiDiff = Math.abs(d1Stats.weightedPlusDi - d1Stats.weightedMinusDi);
+    const dailyBias: DmsBias =
+      (d1Stats.weightedAdx >= 18 || d1DiDiff >= 3.0) &&
+      d1Stats.weightedPlusDi - d1Stats.weightedMinusDi >= 2.0
+        ? 'BULLISH'
+        : (d1Stats.weightedAdx >= 18 || d1DiDiff >= 3.0) &&
+            d1Stats.weightedMinusDi - d1Stats.weightedPlusDi >= 2.0
+          ? 'BEARISH'
+          : 'CHOPPY';
+
+    // 2. Weekly Key Levels (W1 S/R) dari swing H4 + filter konfirmasi range candle > 1.5x ATR H4 rata-rata
+    let trSum = 0;
+    let trCount = 0;
+    for (let i = 1; i < n; i++) {
+      const curr = bars[i];
+      const prev = bars[i - 1];
+      const tr = Math.max(
+        curr.high - curr.low,
+        Math.abs(curr.high - prev.close),
+        Math.abs(curr.low - prev.close)
+      );
+      if (Number.isFinite(tr) && tr > 0) {
+        trSum += tr;
+        trCount += 1;
+      }
+    }
+    const avgAtrH4 = Math.max(
+      1.0,
+      Number((trCount > 0 ? trSum / trCount : params.atrH4 ?? cachedAtrH4 ?? 12.0).toFixed(2))
+    );
+    const minConfirmedRange = avgAtrH4 * 1.5;
+    const dedupeTolerance = Math.max(1.0, avgAtrH4 * 0.5);
+
+    const rawSwingHighs: number[] = [];
+    const rawSwingLows: number[] = [];
+    for (let i = 2; i <= n - 3; i++) {
+      const curr = bars[i];
+      const barRange = curr.high - curr.low;
+      // Filter Volume/Range Confirmation: tolak swing dari candle H4 tipis/sideways (<= 1.5x ATR H4)
+      if (barRange <= minConfirmedRange) continue;
+
+      const isSwingHigh =
+        curr.high >= bars[i - 1].high &&
+        curr.high >= bars[i - 2].high &&
+        curr.high >= bars[i + 1].high &&
+        curr.high >= bars[i + 2].high;
+      if (isSwingHigh && curr.high > spotPrice) {
+        rawSwingHighs.push(Number(curr.high.toFixed(2)));
+      }
+
+      const isSwingLow =
+        curr.low <= bars[i - 1].low &&
+        curr.low <= bars[i - 2].low &&
+        curr.low <= bars[i + 1].low &&
+        curr.low <= bars[i + 2].low;
+      if (isSwingLow && curr.low < spotPrice) {
+        rawSwingLows.push(Number(curr.low.toFixed(2)));
+      }
+    }
+
+    const dedupeNearest = (levels: number[], ascending: boolean): number[] => {
+      const sorted = [...levels].sort((a, b) => (ascending ? a - b : b - a));
+      const picked: number[] = [];
+      for (const lvl of sorted) {
+        if (!picked.some((p) => Math.abs(p - lvl) < dedupeTolerance)) {
+          picked.push(lvl);
+          if (picked.length >= 3) break;
+        }
+      }
+      return picked;
+    };
+
+    const weeklyKeyLevels = {
+      support: dedupeNearest(rawSwingLows, false),     // terdekat di bawah spot lebih dulu
+      resistance: dedupeNearest(rawSwingHighs, true),  // terdekat di atas spot lebih dulu
+    };
+
+    // 3. Daily Structure (BOS / CHoCH konfirmasi wajib minimal 2 candle H4 berturut-turut searah)
+    const structHighs: Array<{ idx: number; price: number }> = [];
+    const structLows: Array<{ idx: number; price: number }> = [];
+    const scanStart = Math.max(2, n - 48);
+    const scanEnd = n - 4;
+    for (let i = scanStart; i <= scanEnd; i++) {
+      if (
+        bars[i].high >= bars[i - 1].high &&
+        bars[i].high >= bars[i - 2].high &&
+        bars[i].high >= bars[i + 1].high &&
+        bars[i].high >= bars[i + 2].high
+      ) {
+        structHighs.push({ idx: i, price: bars[i].high });
+      }
+      if (
+        bars[i].low <= bars[i - 1].low &&
+        bars[i].low <= bars[i - 2].low &&
+        bars[i].low <= bars[i + 1].low &&
+        bars[i].low <= bars[i + 2].low
+      ) {
+        structLows.push({ idx: i, price: bars[i].low });
+      }
+    }
+
+    const fallbackSlice = bars.slice(Math.max(0, n - 26), n - 2);
+    const refSwingHigh =
+      structHighs.length > 0
+        ? structHighs[structHighs.length - 1].price
+        : Math.max(...fallbackSlice.map((b) => b.high));
+    const refSwingLow =
+      structLows.length > 0
+        ? structLows[structLows.length - 1].price
+        : Math.min(...fallbackSlice.map((b) => b.low));
+
+    let priorStructTrend: 'BULLISH' | 'BEARISH' | 'NEUTRAL' = 'NEUTRAL';
+    if (structHighs.length >= 2 && structLows.length >= 2) {
+      const hLast = structHighs[structHighs.length - 1].price;
+      const hPrev = structHighs[structHighs.length - 2].price;
+      const lLast = structLows[structLows.length - 1].price;
+      const lPrev = structLows[structLows.length - 2].price;
+      if (hLast > hPrev && lLast > lPrev) priorStructTrend = 'BULLISH';
+      else if (hLast < hPrev && lLast < lPrev) priorStructTrend = 'BEARISH';
+    } else if (weeklyBias !== 'CHOPPY') {
+      priorStructTrend = weeklyBias;
+    } else if (dailyBias !== 'CHOPPY') {
+      priorStructTrend = dailyBias;
+    }
+
+    // Konfirmasi wajib: 2 candle H4 berturut-turut ditutup searah menembus struktur & penutupan terbaru masih bertahan di luar struktur
+    const lastBar = bars[n - 1];
+    let twoBarBullBreak = false;
+    let twoBarBearBreak = false;
+    for (const pairEnd of [n - 1, n - 2]) {
+      if (pairEnd - 1 < 0) continue;
+      const b1 = bars[pairEnd - 1];
+      const b2 = bars[pairEnd];
+      if (
+        b1.close > refSwingHigh &&
+        b2.close > refSwingHigh &&
+        b1.close > b1.open &&
+        b2.close > b2.open &&
+        lastBar.close > refSwingHigh
+      ) {
+        twoBarBullBreak = true;
+        break;
+      }
+      if (
+        b1.close < refSwingLow &&
+        b2.close < refSwingLow &&
+        b1.close < b1.open &&
+        b2.close < b2.open &&
+        lastBar.close < refSwingLow
+      ) {
+        twoBarBearBreak = true;
+        break;
+      }
+    }
+
+    let dailyStructure: HtfContextGuardSnapshot['dailyStructure'] = 'RANGE';
+    if (twoBarBullBreak) {
+      dailyStructure = priorStructTrend === 'BEARISH' ? 'CHOCH_BULL' : 'BOS_BULL';
+    } else if (twoBarBearBreak) {
+      dailyStructure = priorStructTrend === 'BULLISH' ? 'CHOCH_BEAR' : 'BOS_BEAR';
+    }
+
+    // 4. Output Keputusan Filter (Modulator Risiko & Blokir Makro MN ADX > 45 konsisten)
+    let allowsLongs = !(monthlyBias === 'BEARISH' && monthlyAdx > 45);
+    let allowsShorts = !(monthlyBias === 'BULLISH' && monthlyAdx > 45);
+    let lotSizeModifier = 1.0;
+    let minScoreBonus = 0;
+    const tagParts: string[] = [];
+
+    if (!allowsLongs) {
+      if (effectiveBias === 'BULLISH') {
+        lotSizeModifier = 0.0;
+      }
+      tagParts.push(`MN BEAR (ADX ${monthlyAdx.toFixed(1)} · ${bearDays}d) BLOCK LONGS`);
+    } else if (!allowsShorts) {
+      if (effectiveBias === 'BEARISH') {
+        lotSizeModifier = 0.0;
+      }
+      tagParts.push(`MN BULL (ADX ${monthlyAdx.toFixed(1)} · ${bullDays}d) BLOCK SHORTS`);
+    } else {
+      tagParts.push(`MN ${monthlyBias} (ADX ${mnStats.weightedAdx.toFixed(1)} ≤ 45)`);
+    }
+
+    // Weekly Bias & Key Level Proximity -> +10 minScoreBonus jika mendekati S/R W1 yang belum ditembus
+    const w1ProximityBand = Math.max(avgAtrH4 * 1.15, spotPrice * 0.0035);
+    const nearW1Resistance =
+      effectiveBias === 'BULLISH' &&
+      weeklyKeyLevels.resistance.length > 0 &&
+      weeklyKeyLevels.resistance[0] - spotPrice <= w1ProximityBand;
+    const nearW1Support =
+      effectiveBias === 'BEARISH' &&
+      weeklyKeyLevels.support.length > 0 &&
+      spotPrice - weeklyKeyLevels.support[0] <= w1ProximityBand;
+    if (nearW1Resistance) {
+      minScoreBonus += 10;
+      tagParts.push(`W1 ${weeklyBias} · Near Res $${weeklyKeyLevels.resistance[0].toFixed(0)} (+10)`);
+    } else if (nearW1Support) {
+      minScoreBonus += 10;
+      tagParts.push(`W1 ${weeklyBias} · Near Sup $${weeklyKeyLevels.support[0].toFixed(0)} (+10)`);
+    } else {
+      tagParts.push(`W1 ${weeklyBias} (ADX ${w1Stats.weightedAdx.toFixed(1)})`);
+    }
+
+    // Daily Opposing 6-TF -> lotSizeModifier = 0.5 (kurangi agresivitas 50%, tanpa blokir keras)
+    const dailyOpposesActive =
+      dailyBias !== 'CHOPPY' && effectiveBias !== 'HOLD' && dailyBias !== effectiveBias;
+    if (dailyOpposesActive && lotSizeModifier > 0) {
+      lotSizeModifier = Math.min(lotSizeModifier, 0.5);
+      tagParts.push(`D1 ${dailyBias}/${dailyStructure} Counter (Lot 0.5x)`);
+    } else {
+      tagParts.push(`D1 ${dailyBias}/${dailyStructure}`);
+    }
+
+    return {
+      monthlyBias,
+      monthlyAdx,
+      weeklyKeyLevels,
+      dailyBias,
+      dailyStructure,
+      allowsLongs,
+      allowsShorts,
+      lotSizeModifier: Number(lotSizeModifier.toFixed(2)),
+      minScoreBonus,
+      contextLabel: tagParts.join(' · '),
+    };
+  } catch {
+    return buildWarmUpHtfContextGuard(0);
+  }
+}
+
 function computeWilderAdxDmsBarSeries(bars: OhlcBar[], period = 14): WilderBarMetric[] {
   const n = bars.length;
   const out: WilderBarMetric[] = Array.from({ length: n }, () => ({
@@ -10101,6 +11793,13 @@ async function fetchM15IndicatorsSnapshot(
       marketStructure,
     });
 
+    const htfContextGuard = computeHtfContextGuard({
+      h4Bars: cachedH4Bars,
+      spotPrice: effectiveSpotPrice,
+      effectiveBias: sessionFilteredEval.effectiveBias,
+      atrH4: cachedAtrH4,
+    });
+
     const downTopFlip = computeDownTopFlipSnapshot({
       topDown: sessionFilteredEval.topDown,
       effectiveBias: sessionFilteredEval.effectiveBias,
@@ -10111,6 +11810,7 @@ async function fetchM15IndicatorsSnapshot(
       atrM15: cachedPrecisionBarsSnapshot.atrM15,
       atrVolatilitySynergy,
       sessionClock: cachedSessionClock,
+      htfContext: htfContextGuard,
     });
 
     const sharpBrief = computeAiIndicatorSharpBrief({
@@ -10141,6 +11841,7 @@ async function fetchM15IndicatorsSnapshot(
       pullbackReversal,
       liquiditySweep,
       downTopFlip,
+      htfContextGuard,
       atrVolatilitySynergy,
       sharpBrief,
       sessionBiasFilter: sessionFilteredEval.sessionBiasFilter,
@@ -10430,6 +12131,10 @@ async function fetchM15IndicatorsSnapshot(
     M1: m1Result.bars.length >= 18 ? m1Result.bars.slice(-140) : cachedStructureBars.M1,
     atrH1: computeAtr14FromBars(h1Result.bars, cachedStructureBars.atrH1),
   };
+  if (effectiveH4Bars.length >= 18) {
+    cachedH4Bars = effectiveH4Bars.slice(-180);
+    cachedAtrH4 = computeAtr14FromBars(cachedH4Bars, cachedAtrH4);
+  }
 
   const meja1CfgFresh = resolveActiveAuditorRules().teamDeskParams.meja1Oco;
   const marketStructure = computeAggregateMarketStructureSnapshot({
@@ -10542,6 +12247,13 @@ async function fetchM15IndicatorsSnapshot(
     marketStructure,
   });
 
+  const htfContextGuard = computeHtfContextGuard({
+    h4Bars: cachedH4Bars,
+    spotPrice: effectiveSpotPrice,
+    effectiveBias: sessionFilteredEval.effectiveBias,
+    atrH4: cachedAtrH4,
+  });
+
   const downTopFlip = computeDownTopFlipSnapshot({
     topDown: sessionFilteredEval.topDown,
     effectiveBias: sessionFilteredEval.effectiveBias,
@@ -10552,6 +12264,7 @@ async function fetchM15IndicatorsSnapshot(
     atrM15: cachedPrecisionBarsSnapshot.atrM15,
     atrVolatilitySynergy,
     sessionClock: freshSessionClock,
+    htfContext: htfContextGuard,
   });
 
   const sharpBrief = computeAiIndicatorSharpBrief({
@@ -10619,6 +12332,7 @@ async function fetchM15IndicatorsSnapshot(
       pullbackReversal,
       liquiditySweep,
       downTopFlip,
+      htfContextGuard,
       atrVolatilitySynergy,
       sharpBrief,
       sessionBiasFilter: sessionFilteredEval.sessionBiasFilter,
@@ -10639,6 +12353,7 @@ async function fetchM15IndicatorsSnapshot(
     pullbackReversal,
     liquiditySweep,
     downTopFlip,
+    htfContextGuard,
     atrVolatilitySynergy,
     sharpBrief,
     sessionBiasFilter: sessionFilteredEval.sessionBiasFilter,
@@ -10807,6 +12522,445 @@ function getEnrichedMeja6NewsIntelSnapshot(
   };
 }
 
+function mapNewsEventToTargetSessions(
+  ev: { currency?: string; timestampMs?: number; minutesUntilRelease?: number },
+  clock: GlobalSessionClockSnapshot
+): TradingSessionKey[] {
+  const ts = Number(ev.timestampMs || 0);
+  const currency = String(ev.currency || '').toUpperCase();
+  const targets = new Set<TradingSessionKey>();
+
+  if (Number.isFinite(ts) && ts > 0) {
+    const witaParts = getServerTimeZoneClockParts(new Date(ts), 'Asia/Makassar');
+    const witaHr = witaParts.hour + witaParts.minute / 60;
+    const londonStart = clock.londonDstActive ? 15 : 16;
+    const londonEnd = clock.londonDstActive ? 23.5 : 0.5;
+    const nyStart = clock.newYorkDstActive ? 20 : 21;
+    const nyEnd = clock.newYorkDstActive ? 5 : 6;
+
+    if (witaHr >= 8 && witaHr < londonStart) {
+      targets.add('Asia');
+    }
+    const inLondon =
+      londonEnd > londonStart
+        ? witaHr >= londonStart && witaHr < londonEnd
+        : witaHr >= londonStart || witaHr < londonEnd;
+    if (inLondon) {
+      targets.add('London');
+    }
+    if (witaHr >= nyStart || witaHr < nyEnd) {
+      targets.add('NewYork');
+    }
+  }
+
+  if (targets.size === 0) {
+    if (currency === 'CNY') targets.add('Asia');
+    else if (currency === 'GBP') targets.add('London');
+    else targets.add('NewYork');
+  }
+  return Array.from(targets);
+}
+
+function buildNewsCatalystSummaryBySession(
+  newsSnap: ReturnType<typeof getLiveMeja6NewsIntelSnapshot>,
+  nowMs: number = Date.now()
+): Record<
+  TradingSessionKey,
+  {
+    highCount: number;
+    mediumCount: number;
+    currencies: string[];
+    topCatalystLabel: string | null;
+    eventsSummary: string[];
+  }
+> {
+  const clock = getServerGlobalSessionClock(new Date(nowMs));
+  const initBucket = () => ({
+    highCount: 0,
+    mediumCount: 0,
+    currencies: [] as string[],
+    topCatalystLabel: null as string | null,
+    eventsSummary: [] as string[],
+  });
+  const bySession: Record<TradingSessionKey, ReturnType<typeof initBucket>> = {
+    Asia: initBucket(),
+    London: initBucket(),
+    NewYork: initBucket(),
+  };
+
+  const relevantEvents = (newsSnap?.events || []).filter(
+    (e) => e.minutesUntilRelease >= -120 && e.minutesUntilRelease <= 24 * 60
+  );
+
+  for (const ev of relevantEvents) {
+    const sessList = mapNewsEventToTargetSessions(ev, clock);
+    const label = `${ev.currency} ${ev.impact}: ${ev.title} (${ev.witaTimeLabel || '-'})`.slice(0, 96);
+    for (const s of sessList) {
+      const b = bySession[s];
+      if (ev.impact === 'High') b.highCount += 1;
+      else b.mediumCount += 1;
+      if (!b.currencies.includes(ev.currency)) b.currencies.push(ev.currency);
+      if (!b.topCatalystLabel || (ev.impact === 'High' && !b.topCatalystLabel.includes('High'))) {
+        b.topCatalystLabel = label;
+      }
+      if (b.eventsSummary.length < 3) {
+        b.eventsSummary.push(label);
+      }
+    }
+  }
+
+  return bySession;
+}
+
+function getPreviousTradingSession(sess: TradingSessionKey): TradingSessionKey {
+  if (sess === 'London') return 'Asia';
+  if (sess === 'NewYork') return 'London';
+  return 'NewYork';
+}
+
+function synthesizePreSessionBiasPredictions(options: {
+  nowMs?: number;
+  reason: 'NEWS_SYNC' | 'SESSION_ROLLOVER' | 'FEED_WARMUP' | 'HISTORY_UPDATE' | 'MANUAL_REFRESH';
+  forceRefresh?: boolean;
+}): { updated: boolean; predictions: AllSessionBiasPredictions } {
+  const nowMs = options.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const resolved = resolveActiveAuditorRules(nowMs);
+  const activeSession = resolved.activeSession;
+
+  // 1) Histori Sesi 5 Hari Terakhir (+ fallback profil pembelajaran bila sampel 5d kosong)
+  const hist5d = computeFiveDaySessionHistoryProfile(nowMs);
+
+  // 2) Sentimen News Meja 6 (Forex Factory + AI News Sentiment)
+  const newsSnap = getLiveMeja6NewsIntelSnapshot(nowMs);
+  const newsBySess = buildNewsCatalystSummaryBySession(newsSnap, nowMs);
+  const aiNews = newsSnap.aiAnalysis;
+  const newsXauBias = aiNews?.xauBias ?? 'NEUTRAL';
+  const newsConf = Number(aiNews?.confidence ?? 0);
+  const newsVol = aiNews?.volatilityLevel ?? 'LOW';
+  const newsDir: 'BULLISH' | 'BEARISH' | 'NEUTRAL' =
+    newsXauBias === 'BULLISH' && newsConf >= 58
+      ? 'BULLISH'
+      : newsXauBias === 'BEARISH' && newsConf >= 58
+        ? 'BEARISH'
+        : 'NEUTRAL';
+
+  // 3) Struktur Makro/Mikro Aktif (H4/H1 Makro + M30/M15/M5/M1 Mikro + Market Structure + Sweep + Reversal)
+  const snap =
+    typeof cachedAdxSnapshot !== 'undefined' && Number(cachedAdxSnapshot?.adx14 || 0) > 0
+      ? cachedAdxSnapshot
+      : null;
+  const mm = snap?.topDown?.macroMicroBias ?? null;
+  const h4Tf = snap?.topDown?.timeframes?.find((t) => t.tf === 'H4');
+  const h1Tf = snap?.topDown?.timeframes?.find((t) => t.tf === 'H1');
+  const m15Tf = snap?.topDown?.timeframes?.find((t) => t.tf === 'M15');
+  const h4Bias = h4Tf?.dmsBias ?? snap?.dmsBias ?? 'CHOPPY';
+  const h1Bias = h1Tf?.dmsBias ?? 'CHOPPY';
+  const h4Adx = Number(h4Tf?.adx ?? snap?.adx14 ?? 0);
+  const h1Adx = Number(h1Tf?.adx ?? snap?.adxH1 ?? 0);
+  const m15Adx = Number(m15Tf?.adx ?? snap?.adxM15 ?? 0);
+  const structBias = String(snap?.marketStructure?.structureBias || 'RANGING').toUpperCase();
+  const opposingZoneBlocking = Boolean(snap?.marketStructure?.opposingZoneBlocking);
+  const sweep = snap?.liquiditySweep;
+  const sweepTypeUpper = String(sweep?.sweepType || '').toUpperCase();
+  const opposingSweep = Boolean(
+    sweep &&
+      sweep.sweepType !== 'NONE' &&
+      (sweep.adxDmsConfirmed || Number(sweep.confidenceScore || 0) >= 64) &&
+      sweep.opposesEffectiveBias
+  );
+  const pb = snap?.pullbackReversal;
+  const strongReversalExhaustion = Boolean(
+    pb &&
+      (pb.phase === 'REVERSAL_CONFIRMED' ||
+        pb.takeProfitAction === 'REVERSAL_ALERT' ||
+        Number(pb.exhaustionScore || 0) >= 75)
+  );
+  const revDir = String(pb?.reversalDirection || '').toUpperCase();
+
+  let psychPosture = 'NEUTRAL';
+  try {
+    const psychSnap = getLiveMeja6PsychIntelSnapshot(buildLivePsychIntelContext(), nowMs);
+    psychPosture = psychSnap.momentumPosture || 'NEUTRAL';
+  } catch {
+    psychPosture = 'NEUTRAL';
+  }
+
+  // Evaluasi skor & arah Struktur Makro/Mikro aktif (-40 .. +40)
+  const macroBias: DmsBias = mm?.macroBias ?? (h4Bias !== 'CHOPPY' ? h4Bias : h1Bias);
+  const microBias: DmsBias = mm?.microBias ?? 'CHOPPY';
+  const macroAdxStrong = mm ? mm.macroAdxStrong : h4Adx >= 20 || h1Adx >= 20;
+  const microMomentumStrong = mm ? mm.microMomentumStrong : m15Adx >= 20;
+  const macroMicroConflict = Boolean(
+    mm &&
+      (mm.alignmentMode === 'COUNTER_SELECTIVE' ||
+        (macroBias !== 'CHOPPY' && microBias !== 'CHOPPY' && macroBias !== microBias))
+  );
+
+  let structScore = 0;
+  let structDir: 'BULLISH' | 'BEARISH' | 'NEUTRAL' = 'NEUTRAL';
+  if (snap && !macroMicroConflict) {
+    if (mm?.alignmentMode === 'ALIGNED' && (mm.activeDirection === 'BULLISH' || mm.activeDirection === 'BEARISH')) {
+      structScore = mm.activeDirection === 'BULLISH' ? 32 : -32;
+      if (structBias === mm.activeDirection) structScore += mm.activeDirection === 'BULLISH' ? 6 : -6;
+    } else if (
+      mm?.alignmentMode === 'MICRO_ACTIVE_LOW_MACRO' &&
+      microMomentumStrong &&
+      (microBias === 'BULLISH' || microBias === 'BEARISH')
+    ) {
+      structScore = microBias === 'BULLISH' ? 22 : -22;
+      if (structBias === microBias) structScore += microBias === 'BULLISH' ? 4 : -4;
+    } else {
+      if (h4Bias === 'BULLISH' && (h1Bias === 'BULLISH' || structBias === 'BULLISH')) {
+        structScore = 26;
+      } else if (h4Bias === 'BEARISH' && (h1Bias === 'BEARISH' || structBias === 'BEARISH')) {
+        structScore = -26;
+      } else if (h1Bias === 'BULLISH' && h1Adx >= 20 && structBias !== 'BEARISH') {
+        structScore = 20;
+      } else if (h1Bias === 'BEARISH' && h1Adx >= 20 && structBias !== 'BULLISH') {
+        structScore = -20;
+      }
+    }
+    structScore = Math.max(-40, Math.min(40, structScore));
+    if (structScore >= 16) structDir = 'BULLISH';
+    else if (structScore <= -16) structDir = 'BEARISH';
+  }
+
+  let updated = false;
+  const nextMandates: AllSessionBiasMandates = { ...latestSyncedBiasMandates };
+  const nextPredictions: AllSessionBiasPredictions = { ...latestSyncedBiasPredictions };
+
+  (['Asia', 'London', 'NewYork'] as TradingSessionKey[]).forEach((sessKey) => {
+    const isPreSession = sessKey !== activeSession;
+    const existing = nextPredictions[sessKey];
+
+    if (!isPreSession) {
+      if (existing.isPreSessionPrediction || existing.mandate !== nextMandates[sessKey]) {
+        nextPredictions[sessKey] = {
+          ...existing,
+          mandate: nextMandates[sessKey],
+          isPreSessionPrediction: false,
+          source: existing.source === 'DEFAULT' ? 'LIVE_ACTIVE' : existing.source,
+          updatedAt: existing.updatedAt || nowIso,
+        };
+        updated = true;
+      }
+      return;
+    }
+
+    // Pertahankan prediksi manual AI_AUDITOR kecuali forceRefresh atau sudah kedaluwarsa > 90 menit
+    const existingAgeMs = existing.updatedAt ? nowMs - Date.parse(existing.updatedAt) : Infinity;
+    const keepAiAuditor =
+      existing.source === 'AI_AUDITOR' &&
+      !options.forceRefresh &&
+      Number.isFinite(existingAgeMs) &&
+      existingAgeMs < 90 * 60 * 1000;
+    if (keepAiAuditor) return;
+    if (options.reason === 'FEED_WARMUP' && existing.source !== 'DEFAULT') return;
+
+    const prevSess = getPreviousTradingSession(sessKey);
+    const target5d = hist5d.bySession[sessKey];
+    const prev5d = hist5d.bySession[prevSess];
+    const targetFallbackPerf = latestCrossDeskLearning?.bySession?.[sessKey];
+    const sessNews = newsBySess[sessKey];
+    const hasHighNews = sessNews.highCount > 0;
+    const hasAnyNews = sessNews.highCount + sessNews.mediumCount > 0;
+    const currTag = sessNews.currencies.length > 0 ? sessNews.currencies.join('/') : 'Makro';
+
+    // Hitung skor Histori 5 Hari (gabungan pola arah sesi target 70% + carryover sesi sebelumnya 30%)
+    const combinedHistScore = Math.max(
+      -35,
+      Math.min(
+        35,
+        Math.round(target5d.sessionBiasEdgeScore * 0.7 + prev5d.sessionBiasEdgeScore * 0.3)
+      )
+    );
+    const histBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' =
+      combinedHistScore >= 12
+        ? 'BULLISH'
+        : combinedHistScore <= -12
+          ? 'BEARISH'
+          : 'NEUTRAL';
+
+    // Hitung skor Sentimen News Meja 6 (-35 .. +35)
+    let newsScore = 0;
+    if (newsDir !== 'NEUTRAL') {
+      const confStrength = Math.max(12, Math.min(30, Math.round((newsConf - 42) * 0.65)));
+      const catalystBoost = hasHighNews ? 5 : hasAnyNews ? 2 : 0;
+      newsScore = (newsDir === 'BULLISH' ? 1 : -1) * Math.min(35, confStrength + catalystBoost);
+    }
+
+    const targetWeakHeavyLoss = Boolean(
+      (target5d.total >= 3 && target5d.winRatePct <= 25 && target5d.netPnlIdr < 0) ||
+        (target5d.total === 0 &&
+          targetFallbackPerf &&
+          targetFallbackPerf.total >= 3 &&
+          targetFallbackPerf.winRatePct <= 25 &&
+          targetFallbackPerf.netPnlIdr < 0)
+    );
+
+    // Deteksi Konflik -> wajib fallback ke AUTO_6TF
+    const newsVsStructConflict =
+      newsDir !== 'NEUTRAL' && structDir !== 'NEUTRAL' && newsDir !== structDir;
+    const histVsStructConflict =
+      histBias !== 'NEUTRAL' &&
+      structDir !== 'NEUTRAL' &&
+      histBias !== structDir &&
+      Math.abs(structScore) >= 20;
+    const histVsNewsConflict =
+      histBias !== 'NEUTRAL' &&
+      newsDir !== 'NEUTRAL' &&
+      histBias !== newsDir &&
+      newsConf >= 65;
+
+    const totalCombinedScore = structScore + newsScore + combinedHistScore;
+    const tentativeDir: 'BULLISH' | 'BEARISH' | 'NEUTRAL' =
+      totalCombinedScore >= 24 ? 'BULLISH' : totalCombinedScore <= -24 ? 'BEARISH' : 'NEUTRAL';
+
+    const opposingZoneLabelUpper = String(snap?.marketStructure?.opposingZoneLabel || '').toUpperCase();
+    const isHtfOpposingZone = opposingZoneLabelUpper.includes('H1') || opposingZoneLabelUpper.includes('H4');
+    const structActivelyOpposes =
+      (tentativeDir === 'BULLISH' && structBias === 'BEARISH') ||
+      (tentativeDir === 'BEARISH' && structBias === 'BULLISH');
+    const blockedBySweepOrZone = Boolean(
+      tentativeDir !== 'NEUTRAL' &&
+        ((tentativeDir === 'BULLISH' && opposingSweep && sweepTypeUpper.includes('BSL_SWEEP')) ||
+          (tentativeDir === 'BEARISH' && opposingSweep && sweepTypeUpper.includes('SSL_SWEEP')) ||
+          (opposingZoneBlocking &&
+            (structActivelyOpposes || isHtfOpposingZone || psychPosture === 'REJECTION_SWEEP_RISK')))
+    );
+    const blockerLabel =
+      sweepTypeUpper && sweepTypeUpper !== 'NONE'
+        ? sweepTypeUpper
+        : snap?.marketStructure?.opposingZoneLabel || 'COUNTER_ZONE';
+    const reversalOpposesTentative = Boolean(
+      strongReversalExhaustion &&
+        (revDir === 'BULLISH' || revDir === 'BEARISH') &&
+        (tentativeDir === 'NEUTRAL' || revDir !== tentativeDir || newsDir === revDir)
+    );
+
+    const histNote =
+      target5d.total > 0
+        ? `5H ${sessKey} BUY ${target5d.buy.wins}W/${target5d.buy.losses}L vs SELL ${target5d.sell.wins}W/${target5d.sell.losses}L`
+        : prev5d.total > 0
+          ? `5H ${prevSess} ${prev5d.wins}W/${prev5d.losses}L (${prev5d.dominantDirection})`
+          : `5H belum ada sampel`;
+
+    let predictedMandate: BiasMandate = 'AUTO_6TF';
+    let confidence = 58;
+    let basisSummary = '';
+    let rationale = '';
+
+    if (newsVol === 'EXTREME' && hasHighNews && targetWeakHeavyLoss) {
+      predictedMandate = 'AUTO_6TF';
+      confidence = 63;
+      basisSummary = `Fallback 6-TF · News ${currTag} Ekstrem`;
+      rationale = `Volatilitas news ${currTag} EXTREME + histori 5H ${sessKey} lemah (${histNote}) — fallback AUTO 6-TF.`;
+    } else if (macroMicroConflict) {
+      predictedMandate = 'AUTO_6TF';
+      confidence = 64;
+      basisSummary = `Fallback 6-TF · Konflik Makro/Mikro`;
+      rationale = `Struktur Makro (${macroBias}) berlawanan dengan Mikro (${microBias}) [COUNTER_SELECTIVE] — fallback aman ke AUTO 6-TF.`;
+    } else if (newsVsStructConflict) {
+      predictedMandate = 'AUTO_6TF';
+      confidence = 63;
+      basisSummary = `Fallback 6-TF · News vs Struktur`;
+      rationale = `Sentimen Meja 6 ${currTag} (${newsDir} ${newsConf}%) bentrok dengan struktur Makro/Mikro (${structDir}) — fallback ke AUTO 6-TF.`;
+    } else if (histVsStructConflict || histVsNewsConflict) {
+      predictedMandate = 'AUTO_6TF';
+      confidence = 62;
+      basisSummary = `Fallback 6-TF · Konflik Data 5H`;
+      rationale = `Histori 5 hari (${histNote}) bentrok dengan sinyal live (${
+        histVsStructConflict ? `Struktur ${structDir}` : `News ${newsDir} ${newsConf}%`
+      }) — fallback ke AUTO 6-TF.`;
+    } else if (reversalOpposesTentative) {
+      predictedMandate = 'AUTO_6TF';
+      confidence = 64;
+      basisSummary = `Fallback 6-TF · Reversal ${revDir}`;
+      rationale = `Peringatan Reversal/Exhaustion ${revDir} terdeteksi sebelum sesi ${sessKey} — fallback ke AUTO 6-TF menanti konfirmasi pembukaan.`;
+    } else if (blockedBySweepOrZone) {
+      predictedMandate = 'AUTO_6TF';
+      confidence = 62;
+      basisSummary = `Fallback 6-TF · Zona/Sweep Lawan`;
+      rationale = `Potensi arah ${tentativeDir} tertahan zona/sweep lawan (${blockerLabel}) — fallback ke AUTO 6-TF.`;
+    } else if (tentativeDir !== 'NEUTRAL') {
+      const alignedPillars: string[] = [];
+      if (histBias === tentativeDir) alignedPillars.push('5H');
+      if (newsDir === tentativeDir) alignedPillars.push(`News ${currTag}`);
+      if (structDir === tentativeDir) alignedPillars.push('Makro/Mikro');
+
+      const hasMinimumConsensus =
+        alignedPillars.length >= 2 ||
+        (alignedPillars.length === 1 && Math.abs(totalCombinedScore) >= 26);
+
+      if (hasMinimumConsensus) {
+        predictedMandate = tentativeDir === 'BULLISH' ? 'BULLISH_ONLY' : 'BEARISH_ONLY';
+        confidence = Math.min(
+          92,
+          Math.max(
+            62,
+            Math.round(52 + Math.abs(totalCombinedScore) * 0.42 + alignedPillars.length * 4)
+          )
+        );
+        basisSummary = `${alignedPillars.join(' + ')} → ${tentativeDir === 'BULLISH' ? 'BULL' : 'BEAR'}`;
+        rationale = `Pra-sesi ${sessKey} memprediksi ${tentativeDir} (${alignedPillars.join(' + ')} | ${histNote} | Makro/Mikro ${macroBias}/${microBias} H4 ADX ${h4Adx.toFixed(1)} | News ${newsXauBias} ${newsConf}%${
+          sessNews.topCatalystLabel ? ` · ${sessNews.topCatalystLabel}` : ''
+        }).`;
+      } else {
+        predictedMandate = 'AUTO_6TF';
+        confidence = 57;
+        basisSummary = `Fallback 6-TF · Konsensus Lemah`;
+        rationale = `Skor 3 pilar pra-sesi ${sessKey} (${totalCombinedScore}) belum cukup kuat/konsisten — diarahkan selektif via AUTO 6-TF.`;
+      }
+    } else {
+      predictedMandate = 'AUTO_6TF';
+      confidence = 56;
+      basisSummary = hasAnyNews ? `6-TF Netral · ${currTag} + 5H` : `6-TF Netral · 5H + Struktur`;
+      rationale = `Gabungan 5H (${histNote}), News ${currTag} (${newsXauBias} ${newsConf}%), & Makro/Mikro (${macroBias}/${microBias}) masih netral — mode AUTO 6-TF.`;
+    }
+
+    const nextEntry: SessionBiasPredictionEntry = {
+      mandate: predictedMandate,
+      source: 'NEWS_AND_CARRYOVER',
+      basisSummary: basisSummary.slice(0, 64),
+      rationale: rationale.slice(0, 220),
+      catalystLabel: sessNews.topCatalystLabel,
+      confidence,
+      isPreSessionPrediction: true,
+      updatedAt: nowIso,
+    };
+
+    if (
+      nextMandates[sessKey] !== predictedMandate ||
+      existing.mandate !== predictedMandate ||
+      existing.basisSummary !== nextEntry.basisSummary ||
+      existing.rationale !== nextEntry.rationale ||
+      existing.catalystLabel !== nextEntry.catalystLabel ||
+      existing.source !== nextEntry.source
+    ) {
+      nextMandates[sessKey] = predictedMandate;
+      nextPredictions[sessKey] = nextEntry;
+      updated = true;
+    }
+  });
+
+  if (updated) {
+    latestSyncedBiasMandates = enforceServerActiveSessionBiasMandates(nextMandates, activeSession);
+    latestSyncedBiasPredictions = nextPredictions;
+    if (latestAuditorDirective) {
+      latestAuditorDirective = {
+        ...latestAuditorDirective,
+        biasMandates: latestSyncedBiasMandates,
+        sessionBiasPredictions: latestSyncedBiasPredictions,
+      };
+    }
+    syncMutatedAuditorRulesToAccountStates(activeSession, { activeRulesChanged: false });
+    savePersistedAuditorSharedState();
+  }
+
+  return { updated, predictions: latestSyncedBiasPredictions };
+}
+
 async function triggerMeja6NewsSync(
   forceManualRefresh = false,
   psychTrigger?: 'STARTUP' | 'SESSION_CHANGE' | 'AUTO_15M' | 'MANUAL_NEWS_SYNC'
@@ -10850,6 +13004,12 @@ async function triggerMeja6NewsSync(
     psychOutcome.status === 'fulfilled'
       ? psychOutcome.value
       : getLiveMeja6PsychIntelSnapshot(psychCtx);
+
+  synthesizePreSessionBiasPredictions({
+    nowMs: Date.now(),
+    reason: 'NEWS_SYNC',
+    forceRefresh: forceManualRefresh || newsOutcome.status === 'fulfilled',
+  });
 
   return {
     ...newsSnap,
@@ -11000,6 +13160,8 @@ app.get('/api/market/engine-feed', async (_req: Request, res: Response) => {
         sideCautionMode: feedSideCaution,
         biasAlignmentStatus: adx.biasAlignmentStatus,
         marketStructure: adx.marketStructure,
+        htfLotSizeModifier: adx.htfContextGuard?.lotSizeModifier,
+        htfContextLabel: adx.htfContextGuard?.contextLabel,
       },
     });
 
@@ -11078,15 +13240,56 @@ app.get('/api/market/engine-feed', async (_req: Request, res: Response) => {
     const resolvedAfterGuard = feedAntiDeadlockRes.mutatedRules
       ? resolveActiveAuditorRules(nowFeedMs)
       : resolved;
-    const effectiveFeedSessionParams = resolvedAfterGuard.activeSessionParams;
-    const effectiveFeedBiasMandate = resolvedAfterGuard.activeBiasMandate;
-    const effectiveFeedBiasMandates = resolvedAfterGuard.sessionBiasMandates;
+    const feedLiveConflictFallback = evaluatePreSessionLiveConflictFallback({
+      nowMs: nowFeedMs,
+      resolved: resolvedAfterGuard,
+      indicators: adx,
+      rolledOver: false,
+    });
+    const resolvedAfterConflict = feedLiveConflictFallback.downgraded
+      ? resolveActiveAuditorRules(nowFeedMs)
+      : resolvedAfterGuard;
+    const hasDefaultPreSession = (['Asia', 'London', 'NewYork'] as TradingSessionKey[]).some(
+      (s) =>
+        s !== resolvedAfterConflict.activeSession &&
+        resolvedAfterConflict.sessionBiasPredictions?.[s]?.source === 'DEFAULT'
+    );
+    const resolvedWithPreSession = hasDefaultPreSession
+      ? (() => {
+          synthesizePreSessionBiasPredictions({
+            nowMs: nowFeedMs,
+            reason: 'FEED_WARMUP',
+            forceRefresh: false,
+          });
+          return resolveActiveAuditorRules(nowFeedMs);
+        })()
+      : resolvedAfterConflict;
+    const effectiveFeedSessionParams = resolvedWithPreSession.activeSessionParams;
+    const effectiveFeedBiasMandate = resolvedWithPreSession.activeBiasMandate;
+    const effectiveFeedBiasMandates = resolvedWithPreSession.sessionBiasMandates;
+    const effectiveFeedBiasPredictions = resolvedWithPreSession.sessionBiasPredictions;
 
     const m15TfFeed = adx.topDown?.timeframes?.find((t) => t.tf === 'M15');
     const feedOcoBiasReason = adx.topDown
       ? `6-TF ${adx.topDown.totalScore}/${adx.topDown.minScoreRequired} · ${adx.topDown.consensusBias}`
       : `Bias OCO ${adx.effectiveBias}`;
     const feedGeminiSyncMeta = buildGeminiAuditorSyncMeta(resolvedAfterGuard);
+    const feedFailClosed = getCurrentMeja7FailClosedStatus(nowFeedMs);
+    const feedAllBrokerPositions: RingBrokerPosition[] = Array.isArray(
+      primaryFeedAccountState?.lastKnownAllPositions
+    )
+      ? primaryFeedAccountState.lastKnownAllPositions
+      : [];
+    const feedPendingOrders: CrossTeamPendingOrderLike[] =
+      Array.isArray(primaryFeedAccountState?.lastKnownPendingOrders) &&
+      primaryFeedAccountState.lastKnownPendingOrders.length > 0
+        ? primaryFeedAccountState.lastKnownPendingOrders
+        : primaryFeedAccountState?.activePendingConfig?.orders
+          ? Object.values(primaryFeedAccountState.activePendingConfig.orders).map((ord) => ({
+              id: ord.orderId,
+              orderType: ord.orderType,
+            }))
+          : [];
     const ringFeedRes = await evaluateAndRunRingSquad({
       nowMs: nowFeedMs,
       m15Bars: cachedStructureBars.M15,
@@ -11125,6 +13328,13 @@ app.get('/api/market/engine-feed', async (_req: Request, res: Response) => {
       buyCautionMode: resolvedAfterGuard.teamDeskParams.meja2Buy.cautionMode,
       sellCautionMode: resolvedAfterGuard.teamDeskParams.meja3Sell.cautionMode,
       isWeekendWita: wita.isWeekend,
+      meja7FailClosed: feedFailClosed.failClosedActive,
+      meja7FailClosedReason: feedFailClosed.reason,
+      htfContext: adx.htfContextGuard ?? null,
+      allBrokerPositions: feedAllBrokerPositions,
+      pendingOcoOrders: feedPendingOrders,
+      crossTeamNettingEvaluator: (candidateDir) =>
+        hasOpposingPositionAcrossTeams(feedAllBrokerPositions, candidateDir, true, feedPendingOrders),
       allowLiveExecution: false,
     });
     const feedAntiDeadlockSnapshot: AuditorAntiDeadlockSnapshot = {
@@ -11142,6 +13352,9 @@ app.get('/api/market/engine-feed', async (_req: Request, res: Response) => {
       auditorCooldownActive:
         Math.max(resolvedAfterGuard.activeDirective?.cooldownUntil ?? 0, latestSyncedAuditorCooldownUntil) > nowFeedMs,
       newsIntel: feedNewsSnap,
+      htfContext: adx.htfContextGuard ?? null,
+      openPositions: feedAllBrokerPositions,
+      pendingOrders: feedPendingOrders,
       emitTransitionLogs: false,
     });
 
@@ -11195,6 +13408,7 @@ app.get('/api/market/engine-feed', async (_req: Request, res: Response) => {
         sessionAdxOperators,
         activeBiasMandate: effectiveFeedBiasMandate,
         sessionBiasMandates: effectiveFeedBiasMandates,
+        sessionBiasPredictions: effectiveFeedBiasPredictions,
         entryAllowed: adx.entryAllowed,
         antiFakeoutReason: adx.antiFakeoutReason,
         adxSource: adx.source,
@@ -11210,6 +13424,7 @@ app.get('/api/market/engine-feed', async (_req: Request, res: Response) => {
         pullbackReversal: adx.pullbackReversal,
         liquiditySweep: adx.liquiditySweep,
         downTopFlip: adx.downTopFlip,
+        htfContextGuard: adx.htfContextGuard,
         sharpBrief: adx.sharpBrief,
         liveExnessCapital: feedCapital,
         meetingSession: activeMeetingForFeed,
@@ -11220,14 +13435,15 @@ app.get('/api/market/engine-feed', async (_req: Request, res: Response) => {
         newsIntel: feedNewsSnap,
         recentVolatilityBars: buildRecentXauVolatilityBars(),
         atrVolatilitySynergy: adx.atrVolatilitySynergy,
-        lastFlipVetoEvent: lastGlobalFlipVetoEvent,
-        recentFlipVetoes: recentFlipVetoesHistory,
+        lastFlipVetoEvent: runtimeStateStore.getLastFlipVetoEvent(),
+        recentFlipVetoes: runtimeStateStore.getRecentFlipVetoes(),
         ringSquad: ringFeedRes.snapshot,
         sessionTargets: feedSessionTargetsSnap,
         antiDeadlock: feedAntiDeadlockSnapshot,
         macroMicroBias: adx.topDown?.macroMicroBias,
         dualTeamEntryApproval: feedDualTeamApprovalRes.snapshot,
         crossDeskLearning: latestCrossDeskLearning,
+        fiveDaySessionHistory: computeFiveDaySessionHistoryProfile(nowFeedMs),
         isWeekendWita: wita.isWeekend,
         witaTimeStr: wita.displayLabel,
         updatedAt: new Date().toISOString(),
@@ -11245,7 +13461,7 @@ app.get('/api/market/engine-feed', async (_req: Request, res: Response) => {
 app.post('/api/engine/resync-atr-rules', async (_req: Request, res: Response) => {
   try {
     cachedAdxSnapshot.expiresAt = 0;
-    forceNextMeja5AtrReport = true;
+    runtimeStateStore.markForceNextMeja5Report();
     const resolved = resolveActiveAuditorRules();
     const spot = await fetchLiveSpotAndChange();
     const adx = await fetchM15IndicatorsSnapshot(
@@ -11260,13 +13476,13 @@ app.post('/api/engine/resync-atr-rules', async (_req: Request, res: Response) =>
     return res.json({
       success: true,
       message: m5g
-        ? `Analisa ATR Meja 5 (${m5g.guardTier === 'BLOKIR' ? 'DARURAT' : m5g.guardTier === 'WASPADA' ? 'WASPADA/CATATAN' : 'NORMAL'} · Batas Darurat $${m5g.adaptiveCeilingUsd.toFixed(2)} · Rolling ${m5g.rollingRatio.toFixed(2)}x · Spread Tetap $${FIXED_RISK_SPREAD_USD.toFixed(2)}) dilaporkan ke AI Indikator (pemegang hak VETO tunggal).`
+        ? `Analisa ATR Meja 5 (${m5g.guardTier === 'BLOKIR' ? 'DARURAT' : m5g.guardTier === 'WASPADA' ? 'WASPADA/CATATAN' : 'NORMAL'} · Batas Darurat $${m5g.adaptiveCeilingUsd.toFixed(2)} · Rolling ${m5g.rollingRatio.toFixed(2)}x · Spread Tetap $${FIXED_RISK_SPREAD_USD.toFixed(2)}) dilaporkan ke AI Indikator Meja 7 (pemegang hak VETO tunggal).`
         : `Rule ATR & Volatility 4 sesi berhasil dikalibrasi ulang (${adx.atrVolatilitySynergy?.activeProfileKey ?? resolved.activeSession}).`,
       atrVolatilitySynergy: adx.atrVolatilitySynergy,
       downTopFlip: adx.downTopFlip,
       sharpBrief: adx.sharpBrief,
-      lastFlipVetoEvent: lastGlobalFlipVetoEvent,
-      recentFlipVetoes: recentFlipVetoesHistory,
+      lastFlipVetoEvent: runtimeStateStore.getLastFlipVetoEvent(),
+      recentFlipVetoes: runtimeStateStore.getRecentFlipVetoes(),
     });
   } catch (err: any) {
     return res.status(500).json({
@@ -11278,10 +13494,7 @@ app.post('/api/engine/resync-atr-rules', async (_req: Request, res: Response) =>
 
 // Clear AI Indicator FLIP VETO history log
 app.post('/api/engine/clear-flip-vetoes', (_req: Request, res: Response) => {
-  recentFlipVetoesHistory = [];
-  lastGlobalFlipVetoEvent = null;
-  lastGlobalFlipVetoSig = '';
-  lastGlobalFlipVetoAt = 0;
+  runtimeStateStore.clearFlipVetoes();
   for (const state of accountEngineStates.values()) {
     state.lastFlipVetoEvent = null;
   }
@@ -11391,6 +13604,8 @@ app.post('/api/ring-squad/evaluate', async (_req: Request, res: Response) => {
       buyCautionMode: resolved.teamDeskParams.meja2Buy.cautionMode,
       sellCautionMode: resolved.teamDeskParams.meja3Sell.cautionMode,
       isWeekendWita: wita.isWeekend,
+      meja7FailClosed: getCurrentMeja7FailClosedStatus(nowEvalMs).failClosedActive,
+      meja7FailClosedReason: getCurrentMeja7FailClosedStatus(nowEvalMs).reason,
       allowLiveExecution: false,
     });
     return res.json({
@@ -12587,25 +14802,37 @@ function normalizePendingOrderList(rawJson: any): any[] {
   return arr
     .filter((o: any) => {
       const sym = o?.instrument || o?.symbol;
-      const oType = String(o?.order_type || o?.type || '').toLowerCase();
+      const combinedType = [o?.order_type, o?.type, o?.actionType, o?.orderType]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
       const state = String(o?.state || '').toLowerCase();
       // Exclude SLTP attached orders and non-active orders
-      if (oType === 'sltp') return false;
+      if (combinedType === 'sltp' || combinedType.includes('sltp')) return false;
       if (state && state !== 'placed' && state !== 'pending_new') return false;
       return !sym || String(sym).toUpperCase().includes('XAUUSD');
     })
     .map((o: any) => {
-      const rawType = String(o?.order_type || o?.type || '').toUpperCase();
-      const rawDir = String(o?.direction || o?.side || '').toUpperCase();
-      let orderType: 'BUY_STOP' | 'SELL_STOP' | 'BUY_LIMIT' | 'SELL_LIMIT' = 'BUY_STOP';
-      if (rawType.includes('SELL') && rawType.includes('STOP')) orderType = 'SELL_STOP';
-      else if (rawType.includes('BUY') && rawType.includes('LIMIT')) orderType = 'BUY_LIMIT';
-      else if (rawType.includes('SELL') && rawType.includes('LIMIT')) orderType = 'SELL_LIMIT';
-      else if (rawType === 'STOP') orderType = rawDir.includes('SELL') ? 'SELL_STOP' : 'BUY_STOP';
-      else if (rawType === 'LIMIT') orderType = rawDir.includes('SELL') ? 'SELL_LIMIT' : 'BUY_LIMIT';
+      const rawType = [o?.order_type, o?.type, o?.actionType, o?.orderType]
+        .filter(Boolean)
+        .join(' ')
+        .toUpperCase();
+      const rawDir = [o?.direction, o?.side, o?.action, o?.order_side]
+        .filter(Boolean)
+        .join(' ')
+        .toUpperCase();
+      const isSell = rawType.includes('SELL') || rawDir.includes('SELL');
+      let orderType: 'BUY_STOP' | 'SELL_STOP' | 'BUY_LIMIT' | 'SELL_LIMIT' = isSell
+        ? 'SELL_STOP'
+        : 'BUY_STOP';
+      if (rawType.includes('LIMIT')) {
+        orderType = isSell ? 'SELL_LIMIT' : 'BUY_LIMIT';
+      } else if (rawType.includes('STOP')) {
+        orderType = isSell ? 'SELL_STOP' : 'BUY_STOP';
+      }
 
       return {
-        id: String(o?.order_id || o?.id || o?.ticket || ''),
+        id: String(o?.order_id || o?.orderId || o?.id || o?.ticket || ''),
         symbol: String(o?.instrument || o?.symbol || 'XAUUSD').toUpperCase(),
         orderType,
         volume: Number(o?.volume ?? o?.lots ?? 0.01),
@@ -13969,12 +16196,12 @@ app.post('/api/exness/orders', async (req: Request, res: Response) => {
   }
 
   const orderId =
-    r.json?.operation_id ||
-    r.json?.order_id ||
-    r.json?.position_id ||
-    r.json?.orderId ||
-    r.json?.id ||
-    r.json?.data?.id;
+    r.json?.order_id ??
+    r.json?.orderId ??
+    r.json?.position_id ??
+    r.json?.id ??
+    r.json?.data?.id ??
+    r.json?.operation_id;
   return res.json({
     success: true,
     gatewayUrl,
@@ -14260,9 +16487,9 @@ interface ActivePendingOrderConfig {
   stopLegDistanceUsd?: number;
   anchorBid: number;
   anchorAsk: number;
-  origin?: 'TOP_DOWN_OCO' | 'PROACTIVE_SCOUT_OVERRIDE' | 'NEWS_AI_OVERRIDE';
+  origin?: 'TOP_DOWN_OCO' | 'PROACTIVE_SCOUT_OVERRIDE' | 'NEWS_AI_OVERRIDE' | 'REVERSE_TRAIL_OVERRIDE';
   overrideBias?: EffectiveDirectionalBias | null;
-  authorizedBy?: 'AI_INDICATOR' | 'TOP_DOWN_6TF' | 'NEWS_AI';
+  authorizedBy?: 'AI_INDICATOR' | 'TOP_DOWN_6TF' | 'NEWS_AI' | 'REVERSE_TRAIL';
   orders: Record<string, ActivePendingOrderConfigEntry>;
 }
 
@@ -14303,6 +16530,7 @@ interface AuditorPendingValidationResult {
   targetLimitLegDistanceUsd: number;
   targetStopLegDistanceUsd: number;
   flipRulesAligned: boolean;
+  isMajorRuleUpdate: boolean;
   updates: PendingOrderPriceUpdatePlan[];
 }
 
@@ -14386,6 +16614,29 @@ interface AccountBackendEngineState {
   }>;
   lastSlPatternAutoAuditAt: number;
   lastSlPatternSignature: string;
+  lastKnownAllPositions: RingBrokerPosition[];
+  lastKnownPendingOrders: CrossTeamPendingOrderLike[];
+  lastCrossTeamNettingLogSig: string;
+  lastMeja3ParamLogPosId: string;
+  lastReversalAlertOverrideLogSig: string;
+  lastFlipSniperLogSig: string;
+  reverseTrailingActive: boolean;
+  reverseTrailToken: 'REVERSE_TRAIL_OVERRIDE' | null;
+  reverseTrailingPendingOrders: Record<
+    string,
+    {
+      orderId: string;
+      orderType: 'BUY_STOP' | 'SELL_STOP';
+      price: number;
+      volume: number;
+      sourcePosId: string;
+      sourceDirection: 'BUY' | 'SELL';
+      symbol: string;
+      placedAt: number;
+    }
+  >;
+  reverseTriggeredPosIds: Record<string, number>;
+  lastM1M5SensorLogByPosId: Record<string, { at: number; stepUsd: number }>;
 }
 
 const PENDING_ORDER_EXPIRY_MS = 4 * 60 * 1000; // 4 menit batas tunggu eksekusi pending order sebelum dihapus Meja 6
@@ -14394,26 +16645,11 @@ const REANALYZE_TICK_JITTER_MS = 2000; // Toleransi jitter timer loop 8s saat me
 const RUNNING_MINUS_TIMEOUT_MS = 3 * 60 * 1000; // 3 menit posisi minus -> Auto pasang SL- adaptif ADX(M1) ($3.00–$7.50)
 
 const accountEngineStates = new Map<string, AccountBackendEngineState>();
-const accountTickLocks = new Map<string, Promise<void>>();
 
+// Producer-Consumer Coalescing Queue per account: prevents FIFO lock backlog pile-up on high-frequency ticks
+// while ensuring strictly sequential Consumer execution for each account.
 async function withAccountTickLock<T>(accountId: string, fn: () => Promise<T>): Promise<T> {
-  const prevLock = accountTickLocks.get(accountId) || Promise.resolve();
-  let releaseLock!: () => void;
-  const currentLock = new Promise<void>((resolve) => {
-    releaseLock = resolve;
-  });
-  const chained = prevLock.then(() => currentLock);
-  accountTickLocks.set(accountId, chained);
-
-  await prevLock;
-  try {
-    return await fn();
-  } finally {
-    releaseLock();
-    if (accountTickLocks.get(accountId) === chained) {
-      accountTickLocks.delete(accountId);
-    }
-  }
+  return tickCoalescingQueue.enqueue(accountId, fn);
 }
 
 function parseNumberFlexible(val: unknown): number | null {
@@ -14528,7 +16764,13 @@ async function placeBrokerOrderBackend(
     const errOut = extractBrokerErrorResponse(r);
     return { ok: false, error: errOut.message, rawResponse: errOut.rawResponse, rateLimited: errOut.rateLimited };
   }
-  const orderId = r.json?.operation_id || r.json?.order_id || r.json?.position_id || r.json?.orderId || r.json?.id;
+  const orderId =
+    r.json?.order_id ??
+    r.json?.orderId ??
+    r.json?.position_id ??
+    r.json?.id ??
+    r.json?.data?.id ??
+    r.json?.operation_id;
   return { ok: true, orderId: orderId ? String(orderId) : undefined };
 }
 
@@ -14644,6 +16886,7 @@ async function updateBrokerPendingPriceWithFallbackBackend(
   method?: 'MODIFY' | 'REPLACE';
   newOrderId?: string;
   newPrice: number;
+  cancelledBeforeReplaceFailure?: boolean;
   error?: string;
 }> {
   const roundedPrice = Number(plan.newPrice.toFixed(2));
@@ -14677,17 +16920,37 @@ async function updateBrokerPendingPriceWithFallbackBackend(
     };
   }
 
-  const placeRes = await placeBrokerOrderBackend(gatewayUrl, apiKey, secretKey, accountId, {
+  let appliedPrice = roundedPrice;
+  let placeRes = await placeBrokerOrderBackend(gatewayUrl, apiKey, secretKey, accountId, {
     type: plan.orderType,
     volume: plan.volume,
-    price: roundedPrice,
+    price: appliedPrice,
     sl: plan.sl && plan.sl > 0 ? plan.sl : undefined,
     tp: plan.tp && plan.tp > 0 ? plan.tp : undefined,
   });
+  if (!placeRes.ok && !placeRes.rateLimited) {
+    const widenStep = 0.55;
+    const widenedPrice =
+      plan.orderType === 'BUY_LIMIT' || plan.orderType === 'SELL_STOP'
+        ? Number((appliedPrice - widenStep).toFixed(2))
+        : Number((appliedPrice + widenStep).toFixed(2));
+    const retryPlaceRes = await placeBrokerOrderBackend(gatewayUrl, apiKey, secretKey, accountId, {
+      type: plan.orderType,
+      volume: plan.volume,
+      price: widenedPrice,
+      sl: plan.sl && plan.sl > 0 ? plan.sl : undefined,
+      tp: plan.tp && plan.tp > 0 ? plan.tp : undefined,
+    });
+    if (retryPlaceRes.ok) {
+      placeRes = retryPlaceRes;
+      appliedPrice = widenedPrice;
+    }
+  }
   if (!placeRes.ok) {
     return {
       ok: false,
-      newPrice: roundedPrice,
+      newPrice: appliedPrice,
+      cancelledBeforeReplaceFailure: true,
       error: `Replace pending gagal setelah cancel #${plan.orderId}: ${placeRes.error || 'unknown error'}`,
     };
   }
@@ -14702,7 +16965,7 @@ async function updateBrokerPendingPriceWithFallbackBackend(
     ok: true,
     method: 'REPLACE',
     newOrderId: placeRes.orderId || `${prefixMap[plan.orderType]}-${Date.now()}`,
-    newPrice: roundedPrice,
+    newPrice: appliedPrice,
   };
 }
 
@@ -14742,9 +17005,9 @@ function buildActivePendingOrderConfig(params: {
   stopLegDistanceUsd?: number;
   anchorBid: number;
   anchorAsk: number;
-  origin?: 'TOP_DOWN_OCO' | 'PROACTIVE_SCOUT_OVERRIDE' | 'NEWS_AI_OVERRIDE';
+  origin?: 'TOP_DOWN_OCO' | 'PROACTIVE_SCOUT_OVERRIDE' | 'NEWS_AI_OVERRIDE' | 'REVERSE_TRAIL_OVERRIDE';
   overrideBias?: EffectiveDirectionalBias | null;
-  authorizedBy?: 'AI_INDICATOR' | 'TOP_DOWN_6TF' | 'NEWS_AI';
+  authorizedBy?: 'AI_INDICATOR' | 'TOP_DOWN_6TF' | 'NEWS_AI' | 'REVERSE_TRAIL';
   entries: ActivePendingOrderConfigEntry[];
 }): ActivePendingOrderConfig {
   const orders: Record<string, ActivePendingOrderConfigEntry> = {};
@@ -14780,7 +17043,9 @@ function buildActivePendingOrderConfig(params: {
         ? 'AI_INDICATOR'
         : resolvedOrigin === 'NEWS_AI_OVERRIDE'
           ? 'NEWS_AI'
-          : 'TOP_DOWN_6TF'),
+          : resolvedOrigin === 'REVERSE_TRAIL_OVERRIDE'
+            ? 'REVERSE_TRAIL'
+            : 'TOP_DOWN_6TF'),
     orders,
   };
 }
@@ -14818,8 +17083,9 @@ function relinkActivePendingConfigToBrokerOrders(
   }
 
   // 1. Jika activePendingConfig di memori kosong (mis. pasca server restart), pulihkan dari disk jika tersedia
-  if (!engineState.activePendingConfig && accountId && persistedPendingConfigsByAccount[accountId]) {
-    const diskCfg = persistedPendingConfigsByAccount[accountId];
+  const persistedDiskPending = accountId ? runtimeStateStore.getPendingConfig(accountId) : null;
+  if (!engineState.activePendingConfig && persistedDiskPending) {
+    const diskCfg = persistedDiskPending;
     const cfgAgeMs = now - Number(diskCfg.updatedAt || 0);
     if (cfgAgeMs <= 30 * 60 * 1000) {
       engineState.activePendingConfig = {
@@ -14899,7 +17165,9 @@ function relinkActivePendingConfigToBrokerOrders(
   // 4. Safeguard: bila ini order Override terotorisasi AI Indikator dan semua pending live masih searah overrideBias,
   // pastikan entry order yang tersisa tetap terikat ke cfg.orders agar otorisasi AI Indikator tidak pernah terhapus!
   const isOverrideCfg =
-    (cfg.origin === 'PROACTIVE_SCOUT_OVERRIDE' || cfg.origin === 'NEWS_AI_OVERRIDE') &&
+    (cfg.origin === 'PROACTIVE_SCOUT_OVERRIDE' ||
+      cfg.origin === 'NEWS_AI_OVERRIDE' ||
+      cfg.origin === 'REVERSE_TRAIL_OVERRIDE') &&
     (cfg.overrideBias === 'BULLISH' || cfg.overrideBias === 'BEARISH');
   if (isOverrideCfg) {
     const expectedPrefix = cfg.overrideBias === 'BULLISH' ? 'BUY' : 'SELL';
@@ -14953,10 +17221,20 @@ function validateAuditorAgainstActivePendingConfig(params: {
   liveBid: number;
   liveAsk: number;
   minStopLevel?: number;
+  observedSpreadUsd?: number;
   now?: number;
 }): AuditorPendingValidationResult {
   const now = params.now ?? Date.now();
   const minStopLevel = params.minStopLevel ?? 0.24;
+  const observedSpreadUsd = Math.max(
+    0.1,
+    Number.isFinite(params.observedSpreadUsd) && (params.observedSpreadUsd ?? 0) > 0
+      ? Number(params.observedSpreadUsd)
+      : params.liveAsk > params.liveBid
+        ? Number((params.liveAsk - params.liveBid).toFixed(2))
+        : 0.2
+  );
+  const safeMinPendingDist = Number(Math.max(minStopLevel, observedSpreadUsd + 0.25, 0.55).toFixed(2));
   const resolved = resolveActiveAuditorRules(now);
   const targetSession = resolved.activeSession;
   const targetParams = resolved.activeSessionParams;
@@ -14976,7 +17254,15 @@ function validateAuditorAgainstActivePendingConfig(params: {
       cfg?.origin === 'NEWS_AI_OVERRIDE' &&
       (cfg.overrideBias === 'BULLISH' || cfg.overrideBias === 'BEARISH')
   );
-  const isOverridePendingLocked = isScoutOverridePending || isNewsOverridePending;
+  const isReverseTrailOverridePending = Boolean(
+    !isScoutOverridePending &&
+      !isNewsOverridePending &&
+      params.pendingOrders.length > 0 &&
+      cfg?.origin === 'REVERSE_TRAIL_OVERRIDE' &&
+      (cfg.overrideBias === 'BULLISH' || cfg.overrideBias === 'BEARISH')
+  );
+  const isOverridePendingLocked =
+    isScoutOverridePending || isNewsOverridePending || isReverseTrailOverridePending;
   const targetEffectiveBias: EffectiveDirectionalBias = isOverridePendingLocked
     ? (cfg!.overrideBias as EffectiveDirectionalBias)
     : params.indicators.effectiveBias;
@@ -14994,7 +17280,7 @@ function validateAuditorAgainstActivePendingConfig(params: {
   let targetLimitLegDistanceUsd = params.indicators.limitLegDistanceUsd;
   let targetStopLegDistanceUsd = params.indicators.stopLegDistanceUsd;
   if (
-    (isScoutOverridePending || isNewsOverridePending) &&
+    (isScoutOverridePending || isNewsOverridePending || isReverseTrailOverridePending) &&
     targetEffectiveBias !== params.indicators.effectiveBias
   ) {
     const overridePrecision = computeStructuralPrecisionSnapshot({
@@ -15073,6 +17359,7 @@ function validateAuditorAgainstActivePendingConfig(params: {
       params.pendingOrders.some((po) => !expectedTypes.includes(String(po.orderType || '').toUpperCase())));
 
   let pendingConfigDrift = false;
+  let hasMajorRuleChange = hasOrderTypeMismatch || !flipRulesAligned;
   if (params.pendingOrders.length > 0) {
     if (hasOrderTypeMismatch) {
       pendingConfigDrift = true;
@@ -15086,50 +17373,49 @@ function validateAuditorAgainstActivePendingConfig(params: {
     } else {
       if (targetDirectiveId && cfg.directiveId !== targetDirectiveId) {
         pendingConfigDrift = true;
+        hasMajorRuleChange = true;
         reasons.push(`Pending directiveId (${cfg.directiveId || 'none'}) != (${targetDirectiveId})`);
-      }
-      if (targetUpdatedAt > 0 && cfg.updatedAt < targetUpdatedAt) {
-        pendingConfigDrift = true;
-        reasons.push('Timestamp konfigurasi pending order lebih lama dari pembaruan AI Auditor');
       }
       if (cfg.session !== targetSession) {
         pendingConfigDrift = true;
+        hasMajorRuleChange = true;
         reasons.push(`Transisi sesi WITA pada pending order (${cfg.session} -> ${targetSession})`);
       }
       if (cfg.orderMode && cfg.orderMode !== targetOrderMode) {
         pendingConfigDrift = true;
+        hasMajorRuleChange = true;
         reasons.push(`Perubahan mode order (${cfg.orderMode} -> ${targetOrderMode})`);
       }
       if (cfg.adxOperator && cfg.adxOperator !== targetAdxOperator) {
         pendingConfigDrift = true;
+        hasMajorRuleChange = true;
         reasons.push(`Perubahan operator ADX (${formatAdxOp(cfg.adxOperator)} -> ${formatAdxOp(targetAdxOperator)})`);
       }
       if (!isOverrideAuthorizedActive && cfg.biasMandate && cfg.biasMandate !== targetBiasMandate) {
         pendingConfigDrift = true;
+        hasMajorRuleChange = true;
         reasons.push(`Perubahan mandat bias AI (${cfg.biasMandate} -> ${targetBiasMandate})`);
       }
       if (!isOverrideAuthorizedActive && cfg.effectiveBias && cfg.effectiveBias !== targetEffectiveBias) {
         pendingConfigDrift = true;
+        hasMajorRuleChange = true;
         reasons.push(`Perubahan bias efektif (${cfg.effectiveBias} -> ${targetEffectiveBias})`);
       }
       const paramDiffs = describeSingleSessionParamDiffs(cfg.sessionParams, targetParams);
       if (paramDiffs.length > 0) {
         pendingConfigDrift = true;
+        hasMajorRuleChange = true;
         reasons.push(`Perubahan aturan sesi ${targetSession}: ${paramDiffs.join(', ')}`);
-      }
-      if (!isScoutOverridePending && !isNewsOverridePending && cfg.dmsBias !== params.indicators.dmsBias) {
-        pendingConfigDrift = true;
-        reasons.push(`Perubahan bias DMS (${cfg.dmsBias} -> ${params.indicators.dmsBias})`);
       }
       const prevLimitDist = cfg.limitLegDistanceUsd ?? cfg.sellStopDistanceUsd;
       const prevStopDist = cfg.stopLegDistanceUsd ?? cfg.buyStopDistanceUsd;
       if (
-        Math.abs(prevLimitDist - targetLimitLegDistanceUsd) >= 0.05 ||
-        Math.abs(prevStopDist - targetStopLegDistanceUsd) >= 0.05
+        Math.abs(prevLimitDist - targetLimitLegDistanceUsd) >= 1.5 ||
+        Math.abs(prevStopDist - targetStopLegDistanceUsd) >= 1.5
       ) {
         pendingConfigDrift = true;
         reasons.push(
-          `Perubahan jarak leg OCO (LIM $${prevLimitDist.toFixed(2)}/STP $${prevStopDist.toFixed(2)} -> LIM $${targetLimitLegDistanceUsd.toFixed(2)}/STP $${targetStopLegDistanceUsd.toFixed(2)})`
+          `Pergeseran jarak leg OCO >= $1.50 (LIM $${prevLimitDist.toFixed(2)}/STP $${prevStopDist.toFixed(2)} -> LIM $${targetLimitLegDistanceUsd.toFixed(2)}/STP $${targetStopLegDistanceUsd.toFixed(2)})`
         );
       }
     }
@@ -15142,12 +17428,14 @@ function validateAuditorAgainstActivePendingConfig(params: {
     params.engineState.pendingRulesUpdateRefresh;
 
   const meja1Cfg = resolved.teamDeskParams.meja1Oco;
+  const EFFECTIVE_REANCHOR_COOLDOWN_MS = 120_000;
+  const effectiveReanchorThresholdUsd = Math.max(1.5, meja1Cfg.reanchorThresholdUsd);
   const canStructuralReanchor =
     meja1Cfg.swingSnapEnabled &&
     (Boolean(params.indicators.entryAllowed) || isOverridePendingLocked) &&
     effectiveCooldown <= now &&
     params.engineState.reanchorCountCycle < 3 &&
-    now - params.engineState.lastReanchorAt >= 30_000;
+    now - params.engineState.lastReanchorAt >= EFFECTIVE_REANCHOR_COOLDOWN_MS;
   let triggeredStructuralReanchor = false;
 
   if (params.pendingOrders.length > 0 && !hasOrderTypeMismatch) {
@@ -15164,7 +17452,7 @@ function validateAuditorAgainstActivePendingConfig(params: {
           ((isLimitOrder ? targetLimitLegDistanceUsd : targetStopLegDistanceUsd) * legMult * newsLegMult).toFixed(2)
         )
       );
-      const safeTargetDist = Number(Math.max(minStopLevel, targetDist).toFixed(2));
+      const safeTargetDist = Number(Math.max(safeMinPendingDist, targetDist).toFixed(2));
 
       let expectedPrice: number;
       let liveMeasuredDist: number;
@@ -15184,11 +17472,11 @@ function validateAuditorAgainstActivePendingConfig(params: {
 
       const trackedEntry = cfg?.orders?.[po.id];
       const oldDist = trackedEntry ? trackedEntry.distanceUsd : liveMeasuredDist;
-      const distDrifted = Math.abs(oldDist - safeTargetDist) >= 0.05;
+      const distDrifted = Math.abs(oldDist - safeTargetDist) >= 0.5;
       const absPriceDelta = Math.abs(Number(po.price) - expectedPrice);
-      const priceDriftedFromTarget = absPriceDelta >= 0.05;
+      const priceDriftedFromTarget = absPriceDelta >= effectiveReanchorThresholdUsd;
       const structuralReanchorNeeded =
-        canStructuralReanchor && absPriceDelta >= meja1Cfg.reanchorThresholdUsd;
+        canStructuralReanchor && absPriceDelta >= effectiveReanchorThresholdUsd;
       const violatedStopBuffer =
         (orderType === 'BUY_STOP' && po.price < params.liveAsk + minStopLevel - 0.02) ||
         (orderType === 'SELL_STOP' && po.price > params.liveBid - minStopLevel + 0.02) ||
@@ -15200,10 +17488,10 @@ function validateAuditorAgainstActivePendingConfig(params: {
       }
 
       if (
-        (hasAnyConfigOrAuditDrift && (distDrifted || priceDriftedFromTarget)) ||
+        violatedStopBuffer ||
+        (hasMajorRuleChange && (distDrifted || priceDriftedFromTarget)) ||
         (!trackedEntry && priceDriftedFromTarget) ||
-        structuralReanchorNeeded ||
-        violatedStopBuffer
+        structuralReanchorNeeded
       ) {
         updates.push({
           orderId: po.id,
@@ -15223,7 +17511,7 @@ function validateAuditorAgainstActivePendingConfig(params: {
 
   if (triggeredStructuralReanchor) {
     reasons.push(
-      `[STRUCTURAL RE-ANCHOR] Pergeseran swing M1-M15 >= $${meja1Cfg.reanchorThresholdUsd.toFixed(2)} (${params.indicators.precision.limitAnchorSource}/${params.indicators.precision.stopAnchorSource})`
+      `[STRUCTURAL RE-ANCHOR] Pergeseran swing M1-M15 >= $${effectiveReanchorThresholdUsd.toFixed(2)} (jeda 120s · ${params.indicators.precision.limitAnchorSource}/${params.indicators.precision.stopAnchorSource})`
     );
   }
 
@@ -15287,6 +17575,7 @@ function validateAuditorAgainstActivePendingConfig(params: {
     targetLimitLegDistanceUsd,
     targetStopLegDistanceUsd,
     flipRulesAligned,
+    isMajorRuleUpdate: hasMajorRuleChange || hasOrderTypeMismatch,
     updates,
   };
 }
@@ -15302,6 +17591,7 @@ async function reconcilePendingOrdersWithAuditorValidator(params: {
   liveBid: number;
   liveAsk: number;
   minStopLevel?: number;
+  observedSpreadUsd?: number;
   now?: number;
 }): Promise<PendingReconcileResult> {
   const now = params.now ?? Date.now();
@@ -15312,6 +17602,7 @@ async function reconcilePendingOrdersWithAuditorValidator(params: {
     liveBid: params.liveBid,
     liveAsk: params.liveAsk,
     minStopLevel: params.minStopLevel,
+    observedSpreadUsd: params.observedSpreadUsd,
     now,
   });
   params.engineState.lastValidationResult = validation;
@@ -15353,7 +17644,8 @@ async function reconcilePendingOrdersWithAuditorValidator(params: {
     const prevCfgBeforeCancel = params.engineState.activePendingConfig;
     const wasAiAuthorizedOverride =
       prevCfgBeforeCancel?.origin === 'PROACTIVE_SCOUT_OVERRIDE' ||
-      prevCfgBeforeCancel?.origin === 'NEWS_AI_OVERRIDE';
+      prevCfgBeforeCancel?.origin === 'NEWS_AI_OVERRIDE' ||
+      prevCfgBeforeCancel?.origin === 'REVERSE_TRAIL_OVERRIDE';
     const cancelTargets = [...params.pendingOrders];
     const cancelResults = await Promise.all(
       cancelTargets.map((po) =>
@@ -15493,6 +17785,15 @@ async function reconcilePendingOrdersWithAuditorValidator(params: {
       const plan = validation.updates[idx];
       if (!resUpdate.ok || !resUpdate.method) {
         allSucceeded = false;
+        if (resUpdate.cancelledBeforeReplaceFailure) {
+          delete params.engineState.pendingOrderTimestamps[plan.orderId];
+          removeOrderFromActivePendingConfig(params.engineState, plan.orderId);
+          cancelledOrderIds.push(plan.orderId);
+          const idxDead = params.pendingOrders.findIndex((po) => po.id === plan.orderId);
+          if (idxDead >= 0) {
+            params.pendingOrders.splice(idxDead, 1);
+          }
+        }
         errors.push(resUpdate.error || `Gagal update pending #${plan.orderId}`);
         return;
       }
@@ -15564,7 +17865,8 @@ async function reconcilePendingOrdersWithAuditorValidator(params: {
     const prevPendingCfgForUpdate = params.engineState.activePendingConfig;
     const preservedOriginUpdate =
       prevPendingCfgForUpdate?.origin === 'PROACTIVE_SCOUT_OVERRIDE' ||
-      prevPendingCfgForUpdate?.origin === 'NEWS_AI_OVERRIDE'
+      prevPendingCfgForUpdate?.origin === 'NEWS_AI_OVERRIDE' ||
+      prevPendingCfgForUpdate?.origin === 'REVERSE_TRAIL_OVERRIDE'
         ? prevPendingCfgForUpdate.origin
         : 'TOP_DOWN_OCO';
     params.engineState.activePendingConfig =
@@ -15597,7 +17899,9 @@ async function reconcilePendingOrdersWithAuditorValidator(params: {
                 ? 'AI_INDICATOR'
                 : preservedOriginUpdate === 'NEWS_AI_OVERRIDE'
                   ? 'NEWS_AI'
-                  : 'TOP_DOWN_6TF'),
+                  : preservedOriginUpdate === 'REVERSE_TRAIL_OVERRIDE'
+                    ? 'REVERSE_TRAIL'
+                    : 'TOP_DOWN_6TF'),
             entries: updatedConfigEntries,
           })
         : null;
@@ -15613,6 +17917,8 @@ async function reconcilePendingOrdersWithAuditorValidator(params: {
         params.engineState.profitRuntime.lastReanchorReason = params.engineState.lastReanchorReason;
         teamOpsCounters.reanchorCount += 1;
         teamOpsCounters.updatedAt = new Date().toISOString();
+      } else if (!validation.isMajorRuleUpdate) {
+        params.engineState.lastReanchorAt = now;
       }
       const targetOp = formatAdxOp(validation.targetAdxOperator);
       const overrideSyncTag =
@@ -15620,9 +17926,11 @@ async function reconcilePendingOrdersWithAuditorValidator(params: {
           ? 'OTORISASI AI INDICATOR · FLIP M4 -> OCO SYNC'
           : preservedOriginUpdate === 'NEWS_AI_OVERRIDE'
             ? 'OTORISASI AI INDICATOR · NEWS AI -> OCO SYNC'
-            : isStructuralReanchor
-              ? 'MEJA 1 STRUCTURAL RE-ANCHOR'
-              : 'STATE VALIDATOR -> AUTO-UPDATE PENDING';
+            : preservedOriginUpdate === 'REVERSE_TRAIL_OVERRIDE'
+              ? 'REVERSE TRAILING -> OCO SYNC'
+              : isStructuralReanchor
+                ? 'MEJA 1 STRUCTURAL RE-ANCHOR'
+                : 'STATE VALIDATOR -> AUTO-UPDATE PENDING';
       logs.push({
         division: '[1. OCO SETUP]',
         message: `[${overrideSyncTag}] Bracket Bias ${validation.targetEffectiveBias} (${validation.targetSession} · Mandat ${validation.targetBiasMandate} · ADX H4${targetOp}${validation.targetParams.adxH4}, ATR ${validation.targetParams.atrMult.toFixed(1)}x) diperbarui tanpa membatalkan order: ${updatedSummaryParts.join(' & ')}`,
@@ -15672,7 +17980,8 @@ async function reconcilePendingOrdersWithAuditorValidator(params: {
     const prevPendingCfgForSync = params.engineState.activePendingConfig;
     const preservedOriginSync =
       prevPendingCfgForSync?.origin === 'PROACTIVE_SCOUT_OVERRIDE' ||
-      prevPendingCfgForSync?.origin === 'NEWS_AI_OVERRIDE'
+      prevPendingCfgForSync?.origin === 'NEWS_AI_OVERRIDE' ||
+      prevPendingCfgForSync?.origin === 'REVERSE_TRAIL_OVERRIDE'
         ? prevPendingCfgForSync.origin
         : 'TOP_DOWN_OCO';
     params.engineState.activePendingConfig = buildActivePendingOrderConfig({
@@ -15703,7 +18012,9 @@ async function reconcilePendingOrdersWithAuditorValidator(params: {
           ? 'AI_INDICATOR'
           : preservedOriginSync === 'NEWS_AI_OVERRIDE'
             ? 'NEWS_AI'
-            : 'TOP_DOWN_6TF'),
+            : preservedOriginSync === 'REVERSE_TRAIL_OVERRIDE'
+              ? 'REVERSE_TRAIL'
+              : 'TOP_DOWN_6TF'),
       entries: syncedEntries,
     });
     persistAccountActivePendingConfig(params.accountId, params.engineState.activePendingConfig);
@@ -15712,7 +18023,8 @@ async function reconcilePendingOrdersWithAuditorValidator(params: {
   const syncOp = formatAdxOp(validation.targetAdxOperator);
   const syncedIsOverride =
     params.engineState.activePendingConfig?.origin === 'PROACTIVE_SCOUT_OVERRIDE' ||
-    params.engineState.activePendingConfig?.origin === 'NEWS_AI_OVERRIDE';
+    params.engineState.activePendingConfig?.origin === 'NEWS_AI_OVERRIDE' ||
+    params.engineState.activePendingConfig?.origin === 'REVERSE_TRAIL_OVERRIDE';
   logs.push({
     division: '[1. OCO SETUP]',
     message: syncedIsOverride
@@ -15899,15 +18211,16 @@ async function tryAutoReconcileAccountAfterAudit(targetAccountId?: string): Prom
                       : Number(Math.max(desiredSl, liveAsk + minStopLevel).toFixed(2));
                   syncLabel = `SL+ Trail (${profitCtrl.trailRegime})`;
                 } else if (profitUsdDist >= profitCtrl.smartBeThresholdUsd) {
+                  const dynBeBuf = profitCtrl.effectiveBeLockBufferUsd;
                   const beRaw =
                     pos.direction === 'BUY'
-                      ? Number((pos.openPrice + sideCfg.beLockBufferUsd).toFixed(2))
-                      : Number((pos.openPrice - sideCfg.beLockBufferUsd).toFixed(2));
+                      ? Number((pos.openPrice + dynBeBuf).toFixed(2))
+                      : Number((pos.openPrice - dynBeBuf).toFixed(2));
                   candidateSl =
                     pos.direction === 'BUY'
                       ? Number(Math.min(beRaw, liveBid - minStopLevel).toFixed(2))
                       : Number(Math.max(beRaw, liveAsk + minStopLevel).toFixed(2));
-                  syncLabel = `SL BE (Buffer $${sideCfg.beLockBufferUsd.toFixed(2)})`;
+                  syncLabel = `SL BE (Buffer Dinamis $${dynBeBuf.toFixed(2)})`;
                 }
 
                 // STRICT ONE-WAY RATCHET: Never loosen or pull SL BE / SL+ backward toward loss
@@ -16306,12 +18619,15 @@ function computeDynamicProfitControls(params: {
   profitUsdDist?: number;
 }): {
   smartBeThresholdUsd: number;
+  effectiveBeLockBufferUsd: number;
   trailRegime: DynamicTrailRegime;
   effectiveTrailStepUsd: number;
   partialTpTargetDistUsd: number;
   partialTpStatus: ActiveProfitRuntimeSnapshot['partialTpStatus'];
   aiTriggeredPartialTp50: boolean;
   aiTpTriggerReason: string;
+  earlyWarningTightened: boolean;
+  earlyWarningMessage: string;
   beTrailGate: PatientBeTrailGateSnapshot;
 } {
   const atrM1 = params.indicators.precision?.atrM1 ?? 0.65;
@@ -16320,6 +18636,15 @@ function computeDynamicProfitControls(params: {
     Math.min(
       2.2,
       Math.max(params.minStopLevel, atrM1 * beAtrMult + FIXED_RISK_SPREAD_USD * 0.5)
+    ).toFixed(2)
+  );
+  // Dynamic BE Lock Buffer with Hard Ceiling $1.20 USD: min($1.20, max(base $0.60, 0.3 × ATR M1))
+  const BE_LOCK_BUFFER_HARD_CEILING_USD = 1.2;
+  const baseBeLockBufferUsd = Math.max(0, Number(params.sideCfg.beLockBufferUsd ?? 0.6));
+  const effectiveBeLockBufferUsd = Number(
+    Math.min(
+      BE_LOCK_BUFFER_HARD_CEILING_USD,
+      Math.max(baseBeLockBufferUsd, Number((atrM1 * 0.3).toFixed(2)))
     ).toFixed(2)
   );
 
@@ -16353,7 +18678,7 @@ function computeDynamicProfitControls(params: {
   const pb = params.indicators.pullbackReversal;
   const sw = params.indicators.liquiditySweep;
   let trailRegime: DynamicTrailRegime = 'BALANCED';
-  let effectiveTrailStepUsd = params.sideCfg.stepTrailUsd;
+  let effectiveTrailStepUsd = params.sideCfg.stepTrailUsd ?? 1.5;
 
   const opposingSweepDetected =
     sw &&
@@ -16363,8 +18688,10 @@ function computeDynamicProfitControls(params: {
 
   const pbOpposesPos = Boolean(
     pb &&
-      (params.indicators.effectiveBias === posBias ||
-        (pb.reversalDirection !== 'NONE' && pb.reversalDirection !== posBias))
+      ((pb.reversalDirection !== 'NONE' && pb.reversalDirection !== posBias) ||
+        (pb.reversalDirection === 'NONE' &&
+          Boolean(pb.protectedLevelBreached) &&
+          params.indicators.effectiveBias === posBias))
   );
   const opposingReversalDetected = Boolean(
     pb &&
@@ -16393,14 +18720,26 @@ function computeDynamicProfitControls(params: {
       params.indicators.adxM1Slope >= -0.15
   );
 
+  const peakActiveAdx = Math.max(
+    Number(params.indicators.adxM1) || 0,
+    Number(params.indicators.adxM15) || 0,
+    Number(topDown.adxBlended6Tf) || 0
+  );
+  const adxExpansionDynamicActive =
+    topDown.momentumPhase === 'EXPANSION' && peakActiveAdx > 25;
+
   const isStrongExpansion =
-    ((topDown.momentumPhase === 'EXPANSION' &&
-      topDown.alignedCount >= 4 &&
-      params.indicators.effectiveBias === posBias) ||
+    (adxExpansionDynamicActive ||
+      (topDown.momentumPhase === 'EXPANSION' &&
+        topDown.alignedCount >= 4 &&
+        params.indicators.effectiveBias === posBias) ||
       (downTopSupportsPos && params.indicators.adxM1 >= 22 && params.indicators.diDiffM1 >= 3.0)) &&
     !opposingSweepDetected &&
     !opposingReversalDetected &&
-    (params.indicators.adxM5Slope >= 0 || params.indicators.adxM15Slope >= 0 || params.indicators.adxM1Slope > 0);
+    (adxExpansionDynamicActive ||
+      params.indicators.adxM5Slope >= 0 ||
+      params.indicators.adxM15Slope >= 0 ||
+      params.indicators.adxM1Slope > 0);
 
   const isExhaustion =
     opposingSweepDetected ||
@@ -16425,11 +18764,28 @@ function computeDynamicProfitControls(params: {
     }
   }
 
-  // Gerbang Sabar BE & Trailing SL+ (Durasi Waktu + ADX + DI_Diff + Wewenang AI Indicator)
+  // M1/M5 EARLY WARNING SENSOR (Mengeratkan Trailing 25% tanpa memicu reverse langsung)
+  const m1AdxSlope = params.indicators.adxM1Slope ?? 0;
+  const m5AdxSlope = params.indicators.adxM5Slope ?? 0;
+  const m1DiDiff = params.indicators.diDiffM1 ?? 0;
+  const posDirection = params.direction;
+  const isEarlyWarning =
+    (posDirection === 'BUY' && (m1AdxSlope < -0.5 || m5AdxSlope < -0.5)) ||
+    (posDirection === 'SELL' && (m1AdxSlope < -0.5 || m5AdxSlope < -0.5));
+  let earlyWarningMessage = '';
+  if (isEarlyWarning) {
+    effectiveTrailStepUsd = Number(Math.max(0.35, effectiveTrailStepUsd * 0.75).toFixed(2));
+    if (trailRegime === 'BALANCED') {
+      trailRegime = 'EXHAUSTION_TIGHT';
+    }
+    earlyWarningMessage = `Early Warning terdeteksi (Slope M1 ${m1AdxSlope.toFixed(2)} / M5 ${m5AdxSlope.toFixed(2)}, DI_Diff M1 ${m1DiDiff.toFixed(1)}). Trailing step dikencangkan: ${effectiveTrailStepUsd.toFixed(2)} USD`;
+  }
+
+  // Gerbang Sabar BE & Trailing SL+ (Durasi Minimum 240s + ADX + DI_Diff + Wewenang AI Indicator)
   const holdElapsedSec = Math.max(0, Math.floor(Number(params.posAgeSec) || 0));
   const profitDist = Math.max(0, Number(params.profitUsdDist) || 0);
   const authorityMode: BeTrailAuthorityMode = params.sideCfg.beTrailAuthorityMode || 'PATIENT_HOLD';
-  const baseRequiredSec = Math.max(30, Math.min(300, Math.round(params.sideCfg.minBeHoldSec || 90)));
+  const baseRequiredSec = Math.max(30, Math.min(300, Math.round(params.sideCfg.minBeHoldSec || 240)));
   const requiredHoldSec =
     authorityMode === 'PROTECT_FAST'
       ? Math.max(20, Math.round(baseRequiredSec * 0.4))
@@ -16443,6 +18799,7 @@ function computeDynamicProfitControls(params: {
   const minDiDiffTarget = params.sideCfg.beHoldMinDiDiff || 4.0;
   const windfallThresholdUsd = Number(Math.max(2.0, atrM1 * 2.2).toFixed(2));
   const windfallBypass = profitDist >= windfallThresholdUsd;
+  const hardReversalBypass = Boolean(opposingSweepDetected || opposingReversalDetected);
 
   const momentumStillHealthy =
     params.indicators.effectiveBias === posBias &&
@@ -16452,22 +18809,26 @@ function computeDynamicProfitControls(params: {
     !isExhaustion;
 
   let gateAllowed = true;
-  let statusReason = `Izin BE/Trail terbuka (${holdElapsedSec}s/${requiredHoldSec}s · ${authorityMode})`;
+  let statusReason = `Izin BE/Trail terbuka (${holdElapsedSec}s/${requiredHoldSec}s · ${authorityMode} · Buffer $${effectiveBeLockBufferUsd.toFixed(2)})`;
 
   if (windfallBypass) {
     gateAllowed = true;
-    statusReason = `Windfall Bypass (+$${profitDist.toFixed(2)} >= $${windfallThresholdUsd.toFixed(2)} / 2.2x ATR M1) -> Kunci Profit!`;
-  } else if (isExhaustion) {
+    statusReason = `Windfall Bypass (+$${profitDist.toFixed(2)} >= $${windfallThresholdUsd.toFixed(2)} / 2.2x ATR M1) -> Kunci Profit (Buffer $${effectiveBeLockBufferUsd.toFixed(2)})!`;
+  } else if (hardReversalBypass) {
     gateAllowed = true;
-    statusReason = `Momentum M1/M5 jenuh (ADX Slope ${params.indicators.adxM1Slope.toFixed(2)}) -> Izin kunci BE/Trail cepat`;
+    statusReason = `Konfirmasi Sweep/Reversal Lawan -> Izin proteksi BE/Trail darurat (Buffer $${effectiveBeLockBufferUsd.toFixed(2)})`;
   } else if (authorityMode === 'PROTECT_FAST') {
     gateAllowed = holdElapsedSec >= requiredHoldSec || profitDist >= smartBeThresholdUsd * 1.15;
     statusReason = gateAllowed
       ? `PROTECT_FAST aktif (${holdElapsedSec}s) -> Izin kunci BE/Trail`
       : `PROTECT_FAST tunggu napas awal (${holdElapsedSec}s/${requiredHoldSec}s)`;
   } else if (holdElapsedSec < requiredHoldSec) {
+    // Disiplin PatientBeTrailGate: tahan penuh sebelum requiredHoldSec (240s) tanpa bypass noise slope M1 kecil
     gateAllowed = false;
-    statusReason = `Tahan Sabar BE/Trail (${holdElapsedSec}s/${requiredHoldSec}s · ADX ${adxM1.toFixed(1)} · DIF ${diDiffM1.toFixed(1)})`;
+    statusReason = `Tahan Sabar BE/Trail (${holdElapsedSec}s/${requiredHoldSec}s · Buffer $${effectiveBeLockBufferUsd.toFixed(2)} · ADX ${adxM1.toFixed(1)} · DIF ${diDiffM1.toFixed(1)})`;
+  } else if (isExhaustion) {
+    gateAllowed = true;
+    statusReason = `Durasi ${holdElapsedSec}s tercapai + Momentum M1/M5 jenuh (ADX Slope ${params.indicators.adxM1Slope.toFixed(2)}) -> Izin kunci BE/Trail`;
   } else if (authorityMode === 'PATIENT_HOLD' && momentumStillHealthy && profitDist < windfallThresholdUsd) {
     // Waktu minimum lewat tapi ADX & DI_Diff masih kuat searah -> tahan BE/Trail sampai profit meluas atau momentum mulai melemah
     const extendedHoldSec = Math.round(requiredHoldSec * 1.6);
@@ -16482,12 +18843,15 @@ function computeDynamicProfitControls(params: {
 
   return {
     smartBeThresholdUsd,
+    effectiveBeLockBufferUsd,
     trailRegime,
     effectiveTrailStepUsd,
     partialTpTargetDistUsd,
     partialTpStatus,
     aiTriggeredPartialTp50,
     aiTpTriggerReason,
+    earlyWarningTightened: isEarlyWarning,
+    earlyWarningMessage,
     beTrailGate: {
       allowed: gateAllowed,
       holdElapsedSec,
@@ -16613,7 +18977,9 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
       ? resolvedRules.sessionBiasMandates
       : incomingClientBiasMandates ?? resolvedRules.sessionBiasMandates;
 
-  if (incomingClientParams && !isClientSnapshotStale) {
+  const isClientStrictlyNewer =
+    authoritativeTs <= 0 || (clientUpdatedAtMs > 0 && clientUpdatedAtMs > authoritativeTs + 500);
+  if (incomingClientParams && isClientStrictlyNewer) {
     const changed = !areSessionOcoParamsEqual(latestSyncedSessionParams, incomingClientParams);
     const modeChanged =
       incomingClientOrderModes !== null &&
@@ -16632,7 +18998,10 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
       latestSyncedAdxOperators = incomingClientAdxOperators;
     }
     if (incomingClientBiasMandates) {
-      latestSyncedBiasMandates = incomingClientBiasMandates;
+      latestSyncedBiasMandates = enforceServerActiveSessionBiasMandates(
+        incomingClientBiasMandates,
+        activeWitaSession
+      );
     }
     if (clientUpdatedAtMs > latestSyncedUpdatedAt) {
       latestSyncedUpdatedAt = clientUpdatedAtMs;
@@ -16669,7 +19038,7 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
       allowClientCooldownOverride ? clampedClientAuditorCooldown : 0,
       resolvedRules.auditorCooldownUntil
     );
-    const restoredDiskPending = accountId ? persistedPendingConfigsByAccount[accountId] ?? null : null;
+    const restoredDiskPending = accountId ? runtimeStateStore.getPendingConfig(accountId) : null;
     const restoredDiskPendingBias: DmsBias | undefined =
       restoredDiskPending?.overrideBias === 'BULLISH' || restoredDiskPending?.overrideBias === 'BEARISH'
         ? restoredDiskPending.overrideBias
@@ -16729,6 +19098,11 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
         partialTpTargetDistUsd: 2.4,
         reanchorCountCycle: 0,
         lastReanchorReason: 'Belum ada re-anchor siklus ini',
+        earlyWarningTightened: false,
+        earlyWarningReason: '',
+        reverseTrailingActive: DEFAULT_REVERSE_TRAILING_ACTIVE,
+        reverseTrailingAdxGate: REVERSE_TRIGGERS_ADX_GATE,
+        reverseTrailToken: null,
       },
       meetingSession: null,
       lastProactiveScoutOcoAt: 0,
@@ -16742,6 +19116,17 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
       recentSlOutcomes: [],
       lastSlPatternAutoAuditAt: 0,
       lastSlPatternSignature: '',
+      lastKnownAllPositions: [],
+      lastKnownPendingOrders: [],
+      lastCrossTeamNettingLogSig: '',
+      lastMeja3ParamLogPosId: '',
+      lastReversalAlertOverrideLogSig: '',
+      lastFlipSniperLogSig: '',
+      reverseTrailingActive: DEFAULT_REVERSE_TRAILING_ACTIVE,
+      reverseTrailToken: null,
+      reverseTrailingPendingOrders: {},
+      reverseTriggeredPosIds: {},
+      lastM1M5SensorLogByPosId: {},
     };
     accountEngineStates.set(accountId, engineState);
   } else {
@@ -16799,6 +19184,10 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
     engineState.pendingRulesUpdateRefresh = true;
     engineState.activePendingConfig = null;
     engineState.lastValidationResult = undefined;
+    engineState.reverseTrailToken = null;
+    engineState.reverseTrailingPendingOrders = {};
+    engineState.reverseTriggeredPosIds = {};
+    engineState.lastM1M5SensorLogByPosId = {};
     cachedAdxSnapshot.expiresAt = 0;
   }
 
@@ -16807,7 +19196,17 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
   if (engineState.auditorCooldownUntil > 0 && engineState.auditorCooldownUntil <= now) {
     engineState.auditorCooldownUntil = 0;
   }
-  const postTickResolved = resolveActiveAuditorRules(now);
+  for (const [revPosId, revAt] of Object.entries(engineState.reverseTriggeredPosIds)) {
+    if (!Number.isFinite(revAt) || now - revAt > 30 * 60 * 1000) {
+      delete engineState.reverseTriggeredPosIds[revPosId];
+    }
+  }
+  for (const [sensorPosId, sensorMeta] of Object.entries(engineState.lastM1M5SensorLogByPosId)) {
+    if (!sensorMeta || !Number.isFinite(sensorMeta.at) || now - sensorMeta.at > 30 * 60 * 1000) {
+      delete engineState.lastM1M5SensorLogByPosId[sensorPosId];
+    }
+  }
+  let postTickResolved = resolveActiveAuditorRules(now);
   const activeAuditorCooldownUntil = Math.max(
     engineState.auditorCooldownUntil,
     postTickResolved.auditorCooldownUntil
@@ -16834,6 +19233,14 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
       message: rLog.message,
       type: rLog.type,
     });
+  }
+  if (rolloverCheck.rolledOver) {
+    synthesizePreSessionBiasPredictions({
+      nowMs: now,
+      reason: 'SESSION_ROLLOVER',
+      forceRefresh: true,
+    });
+    postTickResolved = resolveActiveAuditorRules(now);
   }
   const closedRecords: any[] = [];
   const placedPendingOrders: any[] = [];
@@ -16863,6 +19270,27 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
   ]);
   let effectiveIndicators = indicators;
 
+  // Pengaman Live Pra-Sesi -> Fallback 6-TF: jika mandat dari prediksi pra-sesi bentrok dengan data live (Makro/Mikro, Zona/Sweep, Reversal, atau 6-TF), langsung fallback aman ke AUTO_6TF
+  const liveConflictFallback = evaluatePreSessionLiveConflictFallback({
+    nowMs: now,
+    resolved: postTickResolved,
+    indicators: effectiveIndicators,
+    rolledOver: rolloverCheck.rolledOver,
+  });
+  if (liveConflictFallback.downgraded) {
+    postTickResolved = resolveActiveAuditorRules(now);
+    if (liveConflictFallback.logItem) {
+      logs.push(liveConflictFallback.logItem);
+    }
+    effectiveIndicators = await fetchM15IndicatorsSnapshot(
+      engineState.learning.currentAdxThreshold,
+      postTickResolved.activeSessionParams,
+      postTickResolved.activeOrderMode,
+      postTickResolved.activeAdxOperator,
+      'AUTO_6TF'
+    );
+  }
+
   let liveBid = spot.bid;
   let liveAsk = spot.ask;
   const liveSpread = FIXED_RISK_SPREAD_USD;
@@ -16873,9 +19301,72 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
   let positions: any[] = [];
   let pendingOrders: any[] = [];
   let recentClosed: any[] = [];
+  let dealsLog: Array<{
+    dealId: string;
+    orderId: string;
+    positionId: string;
+    type: string;
+    symbol: string;
+    volume: number;
+    price: number;
+    timeMs: number;
+    entryKind: string;
+  }> = [];
   let brokerCashflows: any[] = [];
   let gatewayDiagnostic: any = undefined;
   let activeAccessPoint = gatewayUrl;
+
+  const mapRawDealsToDealsLog = (rawJsonOrArr: any) => {
+    const rawArr = extractRawDealsArray(rawJsonOrArr);
+    return rawArr
+      .filter((d: any) => !isCashflowDeal(d))
+      .map((d: any) => {
+        const rawTypeCombined = [
+          d?.order_type,
+          d?.orderType,
+          d?.type,
+          d?.actionType,
+          d?.deal_type,
+          d?.side,
+          d?.direction,
+          d?.comment,
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toUpperCase();
+        const isSell = rawTypeCombined.includes('SELL');
+        const isBuy = rawTypeCombined.includes('BUY');
+        let normalizedType = isSell ? 'SELL' : isBuy ? 'BUY' : 'UNKNOWN';
+        if (rawTypeCombined.includes('BUY_STOP') || (isBuy && rawTypeCombined.includes('STOP'))) {
+          normalizedType = 'BUY_STOP';
+        } else if (rawTypeCombined.includes('SELL_STOP') || (isSell && rawTypeCombined.includes('STOP'))) {
+          normalizedType = 'SELL_STOP';
+        } else if (rawTypeCombined.includes('BUY_LIMIT') || (isBuy && rawTypeCombined.includes('LIMIT'))) {
+          normalizedType = 'BUY_LIMIT';
+        } else if (rawTypeCombined.includes('SELL_LIMIT') || (isSell && rawTypeCombined.includes('LIMIT'))) {
+          normalizedType = 'SELL_LIMIT';
+        }
+        const timeMs = parseDealTimestampMs(
+          d?.execution_time ??
+            d?.time ??
+            d?.create_time ??
+            d?.close_time ??
+            d?.closed_at ??
+            d?.update_time
+        );
+        return {
+          dealId: String(d?.deal_id || d?.id || d?.ticket || ''),
+          orderId: String(d?.order_id || d?.orderId || d?.order || ''),
+          positionId: String(d?.position_id || d?.positionId || d?.position || ''),
+          type: normalizedType,
+          symbol: String(d?.instrument || d?.symbol || 'XAUUSD').toUpperCase(),
+          volume: Number(d?.volume ?? d?.lots ?? 0),
+          price: Number(d?.price ?? d?.open_price ?? d?.close_price ?? 0),
+          timeMs,
+          entryKind: String(d?.entry || d?.entry_type || d?.action || '').toLowerCase(),
+        };
+      });
+  };
 
   if (!metaApi) {
     const exec = await executeWithAccessPoint(gatewayUrl, apiKey, secretKey, accountId, (activeHost) =>
@@ -16931,6 +19422,7 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
     recentClosed = dealsFetchTick.ok
       ? normalizeClosedHistoryList(dealsFetchTick.rawJson, 100, currency, usdIdr)
       : [];
+    dealsLog = dealsFetchTick.ok ? mapRawDealsToDealsLog(dealsFetchTick.rawDeals) : [];
     brokerCashflows = dealsFetchTick.ok ? normalizeBrokerCashflowsList(dealsFetchTick.rawJson) : [];
   } else {
     const accRes = await fetchBrokerJson(gatewayUrl, apiKey, secretKey, 'GET', `/users/current/accounts/${encodedId}/account-information`);
@@ -16981,6 +19473,7 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
     recentClosed = dealsFetchTickMeta.ok
       ? normalizeClosedHistoryList(dealsFetchTickMeta.rawJson, 100, currency, usdIdr)
       : [];
+    dealsLog = dealsFetchTickMeta.ok ? mapRawDealsToDealsLog(dealsFetchTickMeta.rawDeals) : [];
     brokerCashflows = dealsFetchTickMeta.ok
       ? normalizeBrokerCashflowsList(dealsFetchTickMeta.rawJson)
       : [];
@@ -16997,6 +19490,8 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
 
   // Isolasi Posisi Paralel: Pisahkan tiket ICT-DMS Ring Squad agar Tim 7 Meja OCO & Ring Squad berjalan paralel bebas tanpa saling timpa SL/TP!
   const allBrokerPositions = positions.slice();
+  engineState.lastKnownAllPositions = allBrokerPositions.slice();
+  engineState.lastKnownPendingOrders = pendingOrders.slice();
   positions = allBrokerPositions.filter((p) => !isRingSquadBrokerPosition(p));
 
   // Rekonsiliasi Otoritatif Log Exness -> Target Sesi Tim OCO & Tim ICT (menangkap close cepat, close manual Exness, partial close, & pasca restart!)
@@ -17023,11 +19518,13 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
   const relinkSummary = relinkActivePendingConfigToBrokerOrders(engineState, accountId, pendingOrders, now);
   if ((relinkSummary.relinkedCount > 0 || relinkSummary.restoredFromDisk) && engineState.activePendingConfig) {
     const relinkOriginLabel =
-      engineState.activePendingConfig.origin === 'PROACTIVE_SCOUT_OVERRIDE'
-        ? `OTORISASI AI INDICATOR (FLIP M4 ${engineState.activePendingConfig.overrideBias || ''})`
-        : engineState.activePendingConfig.origin === 'NEWS_AI_OVERRIDE'
-          ? `OTORISASI NEWS AI (${engineState.activePendingConfig.overrideBias || ''})`
-          : `OCO ${engineState.activePendingConfig.effectiveBias || ''}`;
+      engineState.activePendingConfig.origin === 'REVERSE_TRAIL_OVERRIDE'
+        ? `REVERSE TRAILING OCO (${engineState.activePendingConfig.overrideBias || ''})`
+        : engineState.activePendingConfig.origin === 'PROACTIVE_SCOUT_OVERRIDE'
+          ? `OTORISASI AI INDICATOR (FLIP M4 ${engineState.activePendingConfig.overrideBias || ''})`
+          : engineState.activePendingConfig.origin === 'NEWS_AI_OVERRIDE'
+            ? `OTORISASI NEWS AI (${engineState.activePendingConfig.overrideBias || ''})`
+            : `OCO ${engineState.activePendingConfig.effectiveBias || ''}`;
     logs.push({
       division: '[1. OCO SETUP]',
       message: `[RE-LINK TIKET EXNESS] ${relinkSummary.relinkedCount} tiket live Exness berhasil disinkronkan ke ${relinkOriginLabel}${relinkSummary.restoredFromDisk ? ' (dipulihkan pasca restart)' : ''} — otorisasi AI Indikator tetap terkunci.`,
@@ -17057,11 +19554,19 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
     }
   }
 
-  // Sinkronkan timestamp open posisi untuk aturan 3 menit minus (Auto-SL $5 / Auto-Close)
+  // Sinkronkan & Rekonsiliasi Otoritatif Posisi Broker Exness <-> State Lokal (Startup & Pasca-Restart)
+  // Jika state lokal tidak sinkron (mis. pasca restart/crash), paksa state lokal mengikuti broker Exness
+  // agar Trailing SL+, Auto-BE, Partial TP, dan aturan 3 menit minus tetap langsung aktif!
   const activePosIdSet = new Set(positions.map((p) => p.id).filter(Boolean));
-  for (const trackedPosId of Object.keys(engineState.positionOpenedAt)) {
+  const localTrackedBeforeIds = Object.keys(engineState.positionOpenedAt);
+  const prunedStalePositions: string[] = [];
+  const adoptedOpenPositions: string[] = [];
+  for (const trackedPosId of localTrackedBeforeIds) {
     if (!activePosIdSet.has(trackedPosId)) {
       delete engineState.positionOpenedAt[trackedPosId];
+      delete engineState.peakProfitUsdByPosId[trackedPosId];
+      delete engineState.partialTpTakenByPosId[trackedPosId];
+      prunedStalePositions.push(trackedPosId);
     }
   }
   for (const pos of positions) {
@@ -17070,8 +19575,36 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
       const parsedOpenMs = pos.openTime ? Date.parse(pos.openTime) : NaN;
       engineState.positionOpenedAt[pos.id] =
         Number.isFinite(parsedOpenMs) && parsedOpenMs > 0 && parsedOpenMs <= now ? parsedOpenMs : now;
+      if (!engineState.hasSyncedOnce) {
+        adoptedOpenPositions.push(pos.id);
+      }
     }
   }
+  if (!engineState.hasSyncedOnce || adoptedOpenPositions.length > 0 || prunedStalePositions.length > 0) {
+    const recoverySnap = runtimeStateStore.getAccountRecoverySnapshot(accountId);
+    runtimeStateStore.recordReconciliation({
+      accountId,
+      reconciledAt: new Date(now).toISOString(),
+      brokerOpenCount: allBrokerPositions.length,
+      localTrackedBeforeCount: Math.max(
+        localTrackedBeforeIds.length,
+        recoverySnap?.openPositionIds?.length ?? 0
+      ),
+      adoptedOpenPositions,
+      prunedStalePositions,
+      brokerPendingCount: pendingOrders.length,
+    });
+    if (!engineState.hasSyncedOnce && allBrokerPositions.length > 0) {
+      logs.push({
+        division: '[5. RISK / BRIDGE]',
+        message: `[BROKER RECONCILIATION] Sinkronisasi startup Exness selesai: ${allBrokerPositions.length} posisi terbuka aktif (${adoptedOpenPositions.length} diadopsi ke guard SL+/Auto-BE, ${pendingOrders.length} pending aktif). State lokal dipaksa selaras broker.`,
+        type: 'cyber',
+      });
+    }
+  }
+
+  // Evaluasi status Fail-Closed Meja 7 (AI Brain Offline / Circuit Breaker OPEN -> default NO NEW ENTRY)
+  const tickMeja7FailClosed = getCurrentMeja7FailClosedStatus(now);
 
   // Detect newly activated positions (Pending Order -> Active Position)
   if (engineState.hasSyncedOnce) {
@@ -17125,7 +19658,17 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
       marketStructure: indicators.marketStructure,
     },
   });
+  const observedQuoteSpread = Number(
+    Math.max(
+      0.1,
+      Number.isFinite(spot.spread) && spot.spread > 0 ? spot.spread : liveSpread,
+      liveAsk > liveBid ? Number((liveAsk - liveBid).toFixed(2)) : liveSpread
+    ).toFixed(2)
+  );
   const minStopLevel = 0.24;
+  const minSafePendingDistUsd = Number(
+    Math.max(minStopLevel, observedQuoteSpread + 0.25, 0.55).toFixed(2)
+  );
   const adxPassed = Boolean(indicators.entryAllowed);
 
   let nextCondition = 'IDLE';
@@ -17134,7 +19677,427 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
   let lastError = '';
   let lastRawResponse = '';
 
-  // 4. DETECT CLOSED POSITIONS -> SYNC EXNESS DEAL HISTORY + BALANCE DELTA + KONDISI 3 (FLIP PATUH AI AUDITOR, TANPA COOLDOWN PASCA CLOSE)
+  // 3B. DETEKSI REVERSE TRAILING TRIGGER & MANDATORY ANTI-HEDGE ENFORCEMENT (AKUN HEDGING EXNESS)
+  // Re-link dulu bila ID tiket live Exness berubah dari operation_id sementara ke MT5 ticket ID
+  for (const [trackedKey, trackedMeta] of Object.entries(engineState.reverseTrailingPendingOrders)) {
+    if (!activePendingIdSet.has(trackedKey)) {
+      const liveRelinkMatch = pendingOrders.find(
+        (po) =>
+          po.id &&
+          !engineState.reverseTrailingPendingOrders[po.id] &&
+          po.orderType === trackedMeta.orderType &&
+          Math.abs(Number(po.volume || 0.01) - trackedMeta.volume) < 0.0001 &&
+          Math.abs(Number(po.price || 0) - trackedMeta.price) < 0.45
+      );
+      if (liveRelinkMatch) {
+        delete engineState.reverseTrailingPendingOrders[trackedKey];
+        engineState.reverseTrailingPendingOrders[liveRelinkMatch.id] = {
+          ...trackedMeta,
+          orderId: liveRelinkMatch.id,
+          price: Number(Number(liveRelinkMatch.price || trackedMeta.price).toFixed(2)),
+        };
+      }
+    }
+  }
+
+  const adxM15TickNow = effectiveIndicators.adxM15 ?? 0;
+  const recentlyFilledReverseDeal = engineState.reverseTrailingActive
+    ? dealsLog.find((d) => {
+        const isStopType = d.type === 'BUY_STOP' || d.type === 'SELL_STOP';
+        const isTrackedFill = Boolean(d.orderId && engineState.reverseTrailingPendingOrders[d.orderId]);
+        const isRecent = d.timeMs > 0 && now - d.timeMs < (isTrackedFill ? 20_000 : 10_000);
+        const isXau = !d.symbol || d.symbol.includes('XAUUSD');
+        return isStopType && isRecent && isXau;
+      })
+    : undefined;
+
+  let disappearedReverseEntry:
+    | {
+        orderId: string;
+        orderType: 'BUY_STOP' | 'SELL_STOP';
+        sourcePosId: string;
+        sourceDirection: 'BUY' | 'SELL';
+      }
+    | undefined;
+  if (engineState.reverseTrailingActive && engineState.hasSyncedOnce) {
+    for (const trackedMeta of Object.values(engineState.reverseTrailingPendingOrders)) {
+      if (!activePendingIdSet.has(trackedMeta.orderId)) {
+        const expectedNewDir: 'BUY' | 'SELL' = trackedMeta.orderType === 'BUY_STOP' ? 'BUY' : 'SELL';
+        const hasNewMatchingPos =
+          newlyActivatedPositions.some(
+            (np) => np.direction === expectedNewDir && !isRingSquadBrokerPosition(np)
+          ) ||
+          positions.some(
+            (p) =>
+              p.direction === expectedNewDir &&
+              !isRingSquadBrokerPosition(p) &&
+              p.id !== trackedMeta.sourcePosId
+          );
+        if (hasNewMatchingPos) {
+          disappearedReverseEntry = {
+            orderId: trackedMeta.orderId,
+            orderType: trackedMeta.orderType,
+            sourcePosId: trackedMeta.sourcePosId,
+            sourceDirection: trackedMeta.sourceDirection,
+          };
+          break;
+        }
+      }
+    }
+  }
+
+  const openBuyOcoNow = positions.filter((p) => p.direction === 'BUY' && !isRingSquadBrokerPosition(p));
+  const openSellOcoNow = positions.filter((p) => p.direction === 'SELL' && !isRingSquadBrokerPosition(p));
+  const isHedgedOcoActive = openBuyOcoNow.length > 0 && openSellOcoNow.length > 0;
+
+  let reverseFilledDir: 'BUY' | 'SELL' | null = null;
+  let reverseTriggerLabel = '';
+  if (recentlyFilledReverseDeal) {
+    reverseFilledDir = recentlyFilledReverseDeal.type === 'BUY_STOP' ? 'BUY' : 'SELL';
+    reverseTriggerLabel = recentlyFilledReverseDeal.type;
+    if (recentlyFilledReverseDeal.orderId) {
+      delete engineState.reverseTrailingPendingOrders[recentlyFilledReverseDeal.orderId];
+    }
+  } else if (disappearedReverseEntry) {
+    reverseFilledDir = disappearedReverseEntry.orderType === 'BUY_STOP' ? 'BUY' : 'SELL';
+    reverseTriggerLabel = disappearedReverseEntry.orderType;
+    delete engineState.reverseTrailingPendingOrders[disappearedReverseEntry.orderId];
+  } else if (isHedgedOcoActive) {
+    const newestActivated = newlyActivatedPositions.find((p) => !isRingSquadBrokerPosition(p));
+    if (newestActivated) {
+      reverseFilledDir = newestActivated.direction;
+    } else {
+      const latestBuyOpened = Math.max(...openBuyOcoNow.map((p) => engineState.positionOpenedAt[p.id] ?? 0));
+      const latestSellOpened = Math.max(...openSellOcoNow.map((p) => engineState.positionOpenedAt[p.id] ?? 0));
+      reverseFilledDir = latestBuyOpened >= latestSellOpened ? 'BUY' : 'SELL';
+    }
+    reverseTriggerLabel = `${reverseFilledDir}_STOP`;
+  }
+
+  if (reverseFilledDir && engineState.reverseTrailingActive) {
+    const oldDirToClose: 'BUY' | 'SELL' = reverseFilledDir === 'BUY' ? 'SELL' : 'BUY';
+    const oldPositionsToClose = positions.filter(
+      (p) => p.direction === oldDirToClose && !isRingSquadBrokerPosition(p)
+    );
+    if (oldPositionsToClose.length > 0) {
+      for (const oldPos of oldPositionsToClose) {
+        logs.push({
+          division: '[REVERSE TRIGGER]',
+          message: `Pending ${reverseTriggerLabel} tersentuh! Memaksa Close posisi ${oldDirToClose} #${oldPos.id} untuk cegah Hedge.`,
+          type: 'warning',
+        });
+        const closeOppRes = await closeBrokerPositionBackend(
+          gatewayUrl,
+          apiKey,
+          secretKey,
+          accountId,
+          oldPos.id
+        );
+        if (closeOppRes.ok) {
+          engineState.autoClosedTimestamps[oldPos.id] = now;
+          engineState.reverseTriggeredPosIds[oldPos.id] = now;
+          delete engineState.positionOpenedAt[oldPos.id];
+          delete engineState.peakProfitUsdByPosId[oldPos.id];
+          delete engineState.partialTpTakenByPosId[oldPos.id];
+          positions = positions.filter((p) => p.id !== oldPos.id);
+          const idxAllOpp = allBrokerPositions.findIndex((p) => p.id === oldPos.id);
+          if (idxAllOpp >= 0) allBrokerPositions.splice(idxAllOpp, 1);
+        } else {
+          teamOpsCounters.brokerErrorCount += 1;
+          lastError = closeOppRes.error || `Gagal Anti-Hedge close ${oldDirToClose} #${oldPos.id}`;
+          logs.push({
+            division: '[REVERSE TRIGGER]',
+            message: `Gagal menutup posisi lawan ${oldDirToClose} #${oldPos.id}: ${lastError}`,
+            type: 'error',
+          });
+        }
+      }
+    }
+    if (adxM15TickNow >= REVERSE_TRIGGERS_ADX_GATE) {
+      engineState.reverseTrailToken = 'REVERSE_TRAIL_OVERRIDE';
+      engineState.pendingOcoBias = reverseFilledDir === 'BUY' ? 'BULLISH' : 'BEARISH';
+      engineState.lastFlipInfo = `REVERSE TRAILING -> ${reverseFilledDir} (ADX M15 ${adxM15TickNow.toFixed(1)} >= ${REVERSE_TRIGGERS_ADX_GATE})`;
+    } else {
+      engineState.reverseTrailToken = null;
+    }
+  }
+
+  for (const [rtId, rtMeta] of Object.entries(engineState.reverseTrailingPendingOrders)) {
+    if (!activePendingIdSet.has(rtId) || now - rtMeta.placedAt > 24 * 60 * 60 * 1000) {
+      delete engineState.reverseTrailingPendingOrders[rtId];
+    }
+  }
+  if (positions.length === 0) {
+    engineState.reverseTrailingPendingOrders = {};
+    engineState.profitRuntime.reverseTrailingOrderId = undefined;
+    engineState.profitRuntime.reverseTrailingOrderType = undefined;
+    engineState.profitRuntime.reverseTrailingOrderPrice = undefined;
+  }
+
+  const manageReverseTrailingPendingOrder = async (
+    activePos: any,
+    currentPendingOrders: any[],
+    trailDistanceUsd: number
+  ) => {
+    const isBuy = activePos.direction === 'BUY';
+    const targetOrderType: 'BUY_STOP' | 'SELL_STOP' = isBuy ? 'SELL_STOP' : 'BUY_STOP';
+    const activeVolume = Math.max(0.01, Number(activePos.volume) || 0.01);
+    const currentPrice = isBuy ? liveBid : liveAsk;
+    const minBufferUsd = Number(Math.max(0.30, minStopLevel + 0.06, observedQuoteSpread + 0.30).toFixed(2));
+    const safeTrailDist = Number(Math.max(minBufferUsd, Number(trailDistanceUsd) || 1.5).toFixed(2));
+    const targetPrice = isBuy
+      ? Number((currentPrice - safeTrailDist).toFixed(2))
+      : Number((currentPrice + safeTrailDist).toFixed(2));
+
+    const matchingTypeOrders = currentPendingOrders.filter(
+      (o) =>
+        o.orderType === targetOrderType &&
+        (!o.symbol || String(o.symbol).toUpperCase().includes('XAUUSD'))
+    );
+    const exactVolOrders = matchingTypeOrders.filter(
+      (o) => Math.abs(Number(o.volume || 0.01) - activeVolume) < 0.0001
+    );
+
+    if (exactVolOrders.length === 1) {
+      const existing = exactVolOrders[0];
+      const existingPrice = Number(existing.price || 0);
+      const violatesBuffer = isBuy
+        ? existingPrice > liveBid - 0.30 + 0.005
+        : existingPrice < liveAsk + 0.30 - 0.005;
+      const alreadyTighterOrEqual = isBuy
+        ? existingPrice >= targetPrice - 0.001
+        : existingPrice <= targetPrice + 0.001;
+      const withinTolerance = Math.abs(existingPrice - targetPrice) < 0.30;
+
+      if (!violatesBuffer && (withinTolerance || alreadyTighterOrEqual)) {
+        engineState.reverseTrailingPendingOrders[existing.id] = {
+          orderId: existing.id,
+          orderType: targetOrderType,
+          price: Number(existingPrice.toFixed(2)),
+          volume: activeVolume,
+          sourcePosId: activePos.id,
+          sourceDirection: activePos.direction,
+          symbol: 'XAUUSD',
+          placedAt: engineState.reverseTrailingPendingOrders[existing.id]?.placedAt ?? now,
+        };
+        engineState.profitRuntime.reverseTrailingOrderId = existing.id;
+        engineState.profitRuntime.reverseTrailingOrderType = targetOrderType;
+        engineState.profitRuntime.reverseTrailingOrderPrice = Number(existingPrice.toFixed(2));
+        engineState.lastTrailStatus = `${activePos.direction} Reverse Trail (${targetOrderType}) @ $${existingPrice.toFixed(2)} (Jarak $${safeTrailDist.toFixed(2)})`;
+        return;
+      }
+
+      const updRes = await updateBrokerPendingPriceWithFallbackBackend(
+        gatewayUrl,
+        apiKey,
+        secretKey,
+        accountId,
+        {
+          orderId: existing.id,
+          orderType: targetOrderType,
+          oldPrice: existingPrice,
+          newPrice: targetPrice,
+          oldDistanceUsd: Number(Math.abs(currentPrice - existingPrice).toFixed(2)),
+          newDistanceUsd: safeTrailDist,
+          volume: activeVolume,
+          source: 'OCO',
+        }
+      );
+      if (updRes.ok) {
+        const finalId = updRes.newOrderId || existing.id;
+        const finalPrice = Number(updRes.newPrice.toFixed(2));
+        if (finalId !== existing.id) {
+          delete engineState.reverseTrailingPendingOrders[existing.id];
+          delete engineState.pendingOrderTimestamps[existing.id];
+          cancelledPendingIds.push(existing.id);
+          pendingOrders = pendingOrders.filter((po) => po.id !== existing.id);
+          pendingOrders.push({
+            id: finalId,
+            symbol: 'XAUUSD',
+            orderType: targetOrderType,
+            volume: activeVolume,
+            price: finalPrice,
+            sl: 0,
+            tp: 0,
+            createdAt: new Date(now).toISOString(),
+          });
+        } else {
+          existing.price = finalPrice;
+        }
+        engineState.pendingOrderTimestamps[finalId] = now;
+        engineState.reverseTrailingPendingOrders[finalId] = {
+          orderId: finalId,
+          orderType: targetOrderType,
+          price: finalPrice,
+          volume: activeVolume,
+          sourcePosId: activePos.id,
+          sourceDirection: activePos.direction,
+          symbol: 'XAUUSD',
+          placedAt: now,
+        };
+        engineState.profitRuntime.reverseTrailingOrderId = finalId;
+        engineState.profitRuntime.reverseTrailingOrderType = targetOrderType;
+        engineState.profitRuntime.reverseTrailingOrderPrice = finalPrice;
+        engineState.lastTrailStatus = `${activePos.direction} Reverse Trail (${targetOrderType}) -> $${finalPrice.toFixed(2)} (Jarak $${safeTrailDist.toFixed(2)})`;
+        placedPendingOrders.push({
+          orderId: finalId,
+          direction: isBuy ? 'SELL' : 'BUY',
+          orderType: targetOrderType,
+          price: finalPrice,
+          sl: 0,
+          tp: 0,
+          volume: activeVolume,
+          createdAt: new Date(now).toISOString(),
+        });
+        logs.push({
+          division: '[REVERSE TRAILING]',
+          message: `Update ${targetOrderType} #${finalId} @ $${finalPrice.toFixed(2)} (${activeVolume.toFixed(2)} Lot · Jarak $${safeTrailDist.toFixed(2)}) untuk posisi ${activePos.direction} #${activePos.id}`,
+          type: 'success',
+        });
+      } else {
+        teamOpsCounters.brokerErrorCount += 1;
+        lastError = updRes.error || `Gagal update ${targetOrderType} Reverse Trailing`;
+        logs.push({
+          division: '[REVERSE TRAILING]',
+          message: `Gagal update ${targetOrderType} #${existing.id} untuk ${activePos.direction} #${activePos.id}: ${lastError}`,
+          type: 'error',
+        });
+      }
+      return;
+    }
+
+    if (matchingTypeOrders.length > 0) {
+      const cancelWrongResults = await Promise.all(
+        matchingTypeOrders.map((wo) => cancelBrokerPendingBackend(gatewayUrl, apiKey, secretKey, accountId, wo.id))
+      );
+      const cancelledWrongSet = new Set<string>();
+      cancelWrongResults.forEach((cr, idx) => {
+        const wo = matchingTypeOrders[idx];
+        if (cr.ok) {
+          cancelledWrongSet.add(wo.id);
+          cancelledPendingIds.push(wo.id);
+          delete engineState.pendingOrderTimestamps[wo.id];
+          delete engineState.reverseTrailingPendingOrders[wo.id];
+          removeOrderFromActivePendingConfig(engineState, wo.id);
+        }
+      });
+      if (cancelledWrongSet.size > 0) {
+        pendingOrders = pendingOrders.filter((po) => !cancelledWrongSet.has(po.id));
+      }
+    }
+
+    let appliedPrice = targetPrice;
+    let placeRes = await placeBrokerOrderBackend(gatewayUrl, apiKey, secretKey, accountId, {
+      type: targetOrderType,
+      volume: activeVolume,
+      price: appliedPrice,
+    });
+    if (!placeRes.ok && !placeRes.rateLimited) {
+      const widenedDist = Number(Math.max(minBufferUsd + 0.35, safeTrailDist + 0.35).toFixed(2));
+      appliedPrice = isBuy
+        ? Number((liveBid - widenedDist).toFixed(2))
+        : Number((liveAsk + widenedDist).toFixed(2));
+      placeRes = await placeBrokerOrderBackend(gatewayUrl, apiKey, secretKey, accountId, {
+        type: targetOrderType,
+        volume: activeVolume,
+        price: appliedPrice,
+      });
+    }
+    if (placeRes.ok) {
+      const newOrderId = placeRes.orderId || `RT-${targetOrderType}-${now}`;
+      const createdIso = new Date(now).toISOString();
+      engineState.pendingOrderTimestamps[newOrderId] = now;
+      engineState.reverseTrailingPendingOrders[newOrderId] = {
+        orderId: newOrderId,
+        orderType: targetOrderType,
+        price: appliedPrice,
+        volume: activeVolume,
+        sourcePosId: activePos.id,
+        sourceDirection: activePos.direction,
+        symbol: 'XAUUSD',
+        placedAt: now,
+      };
+      pendingOrders.push({
+        id: newOrderId,
+        symbol: 'XAUUSD',
+        orderType: targetOrderType,
+        volume: activeVolume,
+        price: appliedPrice,
+        sl: 0,
+        tp: 0,
+        createdAt: createdIso,
+      });
+      placedPendingOrders.push({
+        orderId: newOrderId,
+        direction: isBuy ? 'SELL' : 'BUY',
+        orderType: targetOrderType,
+        price: appliedPrice,
+        sl: 0,
+        tp: 0,
+        volume: activeVolume,
+        createdAt: createdIso,
+      });
+      audioEvents.radarBreakout = true;
+      engineState.profitRuntime.reverseTrailingOrderId = newOrderId;
+      engineState.profitRuntime.reverseTrailingOrderType = targetOrderType;
+      engineState.profitRuntime.reverseTrailingOrderPrice = appliedPrice;
+      engineState.lastTrailStatus = `${activePos.direction} Reverse Trail (${targetOrderType}) @ $${appliedPrice.toFixed(2)} (Jarak $${safeTrailDist.toFixed(2)})`;
+      logs.push({
+        division: '[REVERSE TRAILING]',
+        message: `Memasang ${targetOrderType} @ $${appliedPrice.toFixed(2)} (${activeVolume.toFixed(2)} Lot · Jarak $${safeTrailDist.toFixed(2)}) untuk posisi ${activePos.direction} #${activePos.id}`,
+        type: 'success',
+      });
+    } else {
+      teamOpsCounters.brokerErrorCount += 1;
+      lastError = placeRes.error || `Gagal pasang ${targetOrderType} Reverse Trailing`;
+      logs.push({
+        division: '[REVERSE TRAILING]',
+        message: `Gagal memasang ${targetOrderType} @ $${appliedPrice.toFixed(2)} untuk ${activePos.direction} #${activePos.id}: ${lastError}`,
+        type: 'error',
+      });
+    }
+  };
+
+  const cancelReverseTrailingPendingOrders = async (activePos: any, reasonMsg: string) => {
+    const targetOrderType: 'BUY_STOP' | 'SELL_STOP' =
+      activePos?.direction === 'BUY' ? 'SELL_STOP' : 'BUY_STOP';
+    const activeVolume = Math.max(0.01, Number(activePos?.volume) || 0.01);
+    const toCancel = pendingOrders.filter(
+      (po) =>
+        Boolean(engineState.reverseTrailingPendingOrders[po.id]) ||
+        (po.orderType === targetOrderType &&
+          Math.abs(Number(po.volume || 0.01) - activeVolume) < 0.0001)
+    );
+    if (toCancel.length > 0) {
+      const cancelResults = await Promise.all(
+        toCancel.map((po) => cancelBrokerPendingBackend(gatewayUrl, apiKey, secretKey, accountId, po.id))
+      );
+      const cancelledSet = new Set<string>();
+      cancelResults.forEach((cr, idx) => {
+        const po = toCancel[idx];
+        if (cr.ok) {
+          cancelledSet.add(po.id);
+          cancelledPendingIds.push(po.id);
+          delete engineState.pendingOrderTimestamps[po.id];
+          delete engineState.reverseTrailingPendingOrders[po.id];
+          removeOrderFromActivePendingConfig(engineState, po.id);
+        }
+      });
+      if (cancelledSet.size > 0) {
+        pendingOrders = pendingOrders.filter((po) => !cancelledSet.has(po.id));
+        logs.push({
+          division: '[REVERSE TRAILING]',
+          message: reasonMsg,
+          type: 'warning',
+        });
+      }
+    }
+    engineState.profitRuntime.reverseTrailingOrderId = undefined;
+    engineState.profitRuntime.reverseTrailingOrderType = undefined;
+    engineState.profitRuntime.reverseTrailingOrderPrice = undefined;
+  };
+
+  // 4. DETECT CLOSED POSITIONS -> SYNC EXNESS DEAL HISTORY + BALANCE DELTA + REVERSE TRAILING GATE (Meja 2/3)
   const closedPositions = engineState.hasSyncedOnce
     ? engineState.prevOpenPositions.filter((prevPos) => !positions.some((curr) => curr.id && curr.id === prevPos.id))
     : [];
@@ -17243,14 +20206,20 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
     const accCurrencyUpper = String(accountData.currency || 'IDR').toUpperCase();
 
     const closedOutcomes: Array<{
+      positionId: string;
       direction: 'BUY' | 'SELL';
       status: 'WIN' | 'LOSS' | 'BE';
       pnlIdr: number;
       formattedPnl: string;
+      closePrice: number;
+      isReverseTrailingCandidate: boolean;
+      triggerReason: 'TRAILING_SL_PLUS' | 'SMART_BE' | 'NONE';
     }> = [];
 
     for (let i = 0; i < closedPositions.length; i++) {
       const closedPos = closedPositions[i];
+      const wasAutoClosedThisPos = Boolean(engineState.autoClosedTimestamps[closedPos.id]);
+      const wasReverseHandledThisPos = Boolean(engineState.reverseTriggeredPosIds[closedPos.id]);
       if (engineState.autoClosedTimestamps[closedPos.id]) {
         delete engineState.autoClosedTimestamps[closedPos.id];
       }
@@ -17385,10 +20354,14 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
         status === 'WIN' ? 'REWARD (SL+ PROFIT)' : status === 'BE' ? 'PUNISH (SL BE)' : 'PUNISH (SL- LOSS)';
 
       closedOutcomes.push({
+        positionId: closedPos.id,
         direction: closedPos.direction,
         status,
         pnlIdr,
         formattedPnl,
+        closePrice,
+        isReverseTrailingCandidate: false,
+        triggerReason: wasReverseHandledThisPos ? 'TRAILING_SL_PLUS' : 'NONE',
       });
 
       const peakDist = engineState.peakProfitUsdByPosId[closedPos.id] ?? 0;
@@ -17422,7 +20395,7 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
       delete engineState.peakProfitUsdByPosId[closedPos.id];
       delete engineState.partialTpTakenByPosId[closedPos.id];
 
-      closedRecords.push({
+      const closedTradeRecord = {
         id: `OCO-${Date.now()}-${i}`,
         positionId: closedPos.id,
         date: new Date().toISOString().replace('T', ' ').slice(0, 16),
@@ -17442,7 +20415,17 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
         notes: `[${outcomeTag}] ${syncSource}: ${closedPos.direction} @ $${closedPos.openPrice.toFixed(2)} -> Close $${closePrice.toFixed(2)}`,
         divisionRef: 'Divisi 6 Auto-Journal',
         triggeredAt: new Date().toISOString(),
-      });
+      };
+      closedRecords.push(closedTradeRecord);
+      const hist5dRes = ingestTradesIntoFiveDayHistory([closedTradeRecord], now, true);
+      if (hist5dRes.changed) {
+        synthesizePreSessionBiasPredictions({
+          nowMs: now,
+          reason: 'HISTORY_UPDATE',
+          forceRefresh: false,
+        });
+        savePersistedAuditorSharedState();
+      }
 
       recordTeamClosedTradePnlIdr({
         team: 'oco',
@@ -17505,8 +20488,12 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
           type: postCloseOcoTargetCheck.lockAlertLog.type,
         });
       }
+      const lastWasReverseClosed = Boolean(
+        lastOutcome && engineState.reverseTriggeredPosIds[lastOutcome.positionId]
+      );
       const shouldStartBrainstormMeeting =
         !postCloseOcoTargetCheck.locked &&
+        !lastWasReverseClosed &&
         lastOutcome &&
         (lastOutcome.status === 'BE' || lastOutcome.status === 'LOSS');
 
@@ -17525,7 +20512,7 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
         // SL+ (Reward / Profit): Tidak rapat & tidak Flip — lanjut cek/siapkan OCO Searah Bias!
         logs.push({
           division: '[4. FLIP TRIGGER]',
-          message: `[REWARD SL+] Posisi ${lastOutcome?.direction || ''} ditutup PROFIT (${lastOutcome?.formattedPnl || 'SL+'}). Meja 4 TIDAK Flip & langsung lanjut tanpa rapat jeda.`,
+          message: `[REWARD SL+] Posisi ${lastOutcome?.direction || ''} ditutup PROFIT (${lastOutcome?.formattedPnl || 'SL+'}). ${engineState.reverseTrailingActive ? 'Meja 4 STANDBY (Reverse Trailing Meja 2/3 aktif)' : 'Meja 4 TIDAK Flip & langsung lanjut tanpa rapat jeda'}.`,
           type: 'success',
         });
       } else {
@@ -17971,8 +20958,12 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
       const pendingFlipDir = finishedMeeting.pendingFlipDirection;
       finishedMeeting.pendingFlipDirection = null;
       const activeTeamParamsPostMeet = postTickResolved.teamDeskParams;
+      if (pendingFlipDir && engineState.reverseTrailingActive) {
+        engineState.lastFlipInfo = 'FLIP dinonaktifkan. Reversal ditangani oleh Reverse Trailing (Meja 2/3).';
+      }
 
       if (
+        !engineState.reverseTrailingActive &&
         pendingFlipDir &&
         positions.length === 0 &&
         activeAuditorCooldownUntil <= now &&
@@ -17998,42 +20989,67 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
           minRequiredScore: activeTeamParamsPostMeet.meja4Flip.minReversalScore,
           atrM15: cachedPrecisionBarsSnapshot.atrM15,
           forcedTargetBias: pendingFlipDir === 'BUY' ? 'BULLISH' : 'BEARISH',
+          atrVolatilitySynergy: flipIndicators.atrVolatilitySynergy,
+          sessionClock: serverSessionClock,
+          htfContext: flipIndicators.htfContextGuard ?? null,
         });
         const expectedFlipAllowed = pendingFlipDir === 'BUY' ? 'BUY_ONLY' : 'SELL_ONLY';
         const expectedFlipBias = pendingFlipDir === 'BUY' ? 'BULLISH' : 'BEARISH';
-        // ATURAN WAJIB: FLIP Tim OCO DILARANG MELAWAN BIAS AKTIF TIM OCO (Blokir total)
+        // FLIP Pasca-Rapat: izinkan searah Bias aktif ATAU via Override Gate resmi yang lolos VETO Meja 7
         const flipMatchesActiveOcoBias =
           flipIndicators.effectiveBias !== 'HOLD' &&
           flipIndicators.effectiveBias === expectedFlipBias;
+        const postMeetOverrideApproved = Boolean(
+          dtFlip.proactiveScout?.overrideGateQualified &&
+            !dtFlip.proactiveScout?.vetoAssessment?.isVetoed
+        );
+        const flipDirectionAuthorized = flipMatchesActiveOcoBias || postMeetOverrideApproved;
         const flipSideCautionMode =
           pendingFlipDir === 'BUY'
             ? activeTeamParamsPostMeet.meja2Buy.cautionMode
             : activeTeamParamsPostMeet.meja3Sell.cautionMode;
         const flipSidePaused = flipSideCautionMode === 'PAUSE_SIDE';
-        // Hak VETO mutlak hanya di AI Indikator (Meja 5 murni menganalisis & melapor)
+        // Hak VETO tunggal hanya di AI Indikator Meja 7 (termasuk Fail-Closed Safe Mode jika AI Brain offline)
         const flipAiEmergencyVeto = Boolean(
-          flipIndicators.atrVolatilitySynergy?.blocksNewEntry ||
+          tickMeja7FailClosed.failClosedActive ||
+            flipIndicators.atrVolatilitySynergy?.blocksNewEntry ||
             dtFlip.proactiveScout?.vetoAssessment?.isVetoed
         );
         const downTopConfirmed =
-          flipMatchesActiveOcoBias &&
+          flipDirectionAuthorized &&
           dtFlip.flipReady &&
           dtFlip.flipAllowedDirection === expectedFlipAllowed &&
           dtFlip.structureTrigger !== 'NONE' &&
           !flipSidePaused &&
           !flipAiEmergencyVeto;
 
-        if (!downTopConfirmed) {
+        const postMeetFlipCrossNetting = hasOpposingPositionAcrossTeams(
+          allBrokerPositions,
+          pendingFlipDir,
+          false,
+          pendingOrders
+        );
+
+        if (postMeetFlipCrossNetting.blocked) {
+          engineState.lastFlipInfo = `FLIP ${pendingFlipDir} PASCA-RAPAT DITAHAN -> ${postMeetFlipCrossNetting.reason}`;
+          logs.push({
+            division: '[7. AI AUDITOR]',
+            message: `[CROSS-TIM NETTING · BLOKIR FLIP PASCA-RAPAT] FLIP ${pendingFlipDir} ditahan: ${postMeetFlipCrossNetting.reason}.`,
+            type: 'warning',
+          });
+        } else if (!downTopConfirmed) {
           teamOpsCounters.flipBlockedNoReversal += 1;
-          const blockReason = !flipMatchesActiveOcoBias
-            ? `BLOKIR_LAWAN_BIAS: FLIP ${pendingFlipDir} (${expectedFlipBias}) melawan Bias aktif Tim OCO (${flipIndicators.effectiveBias})`
-            : flipSidePaused
-              ? `Sisi ${pendingFlipDir} sedang PAUSE_SIDE dari AI Indicator`
-              : flipAiEmergencyVeto
-                ? flipIndicators.atrVolatilitySynergy?.blockReason ||
-                  dtFlip.proactiveScout?.vetoAssessment?.shortHeadline ||
-                  'VETO Darurat AI Indikator'
-                : dtFlip.reason;
+          const blockReason = tickMeja7FailClosed.failClosedActive
+            ? tickMeja7FailClosed.reason
+            : !flipDirectionAuthorized
+              ? `[FLIP SNIPER] Ditolak: FLIP ${pendingFlipDir} (${expectedFlipBias}) melawan Bias aktif Tim OCO (${flipIndicators.effectiveBias}) & belum memenuhi Override Gate Mode Sniper (Score ≥ 82, Exhaustion ≥ 65, CHoCH/MSS atau Sweep)`
+              : flipSidePaused
+                ? `Sisi ${pendingFlipDir} sedang PAUSE_SIDE dari AI Indicator`
+                : flipAiEmergencyVeto
+                  ? flipIndicators.atrVolatilitySynergy?.blockReason ||
+                    dtFlip.proactiveScout?.vetoAssessment?.shortHeadline ||
+                    'VETO Darurat AI Indikator'
+                  : dtFlip.reason;
           engineState.lastFlipInfo = `FLIP ${pendingFlipDir} PASCA-RAPAT DITAHAN -> ${blockReason}`;
           logs.push({
             division: '[7. AI INDICATOR]',
@@ -18050,6 +21066,18 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
             liveSpread,
             meja5: activeTeamParamsPostMeet.meja5Risk,
           });
+          const flipHtfCtx = flipIndicators.htfContextGuard;
+          const flipOpposesStrongMn = Boolean(
+            flipHtfCtx &&
+              ((pendingFlipDir === 'BUY' && !flipHtfCtx.allowsLongs) ||
+                (pendingFlipDir === 'SELL' && !flipHtfCtx.allowsShorts))
+          );
+          const effectiveFlipHtfLotMod =
+            flipOpposesStrongMn && postMeetOverrideApproved
+              ? 0.5
+              : flipOpposesStrongMn
+                ? 0.0
+                : flipHtfCtx?.lotSizeModifier ?? 1.0;
           const flipLotAudit = computeServerAdaptiveLotAudit({
             equityIdr: liveEquityIdr,
             manualBaseBalanceIdr: baseBalanceIdr,
@@ -18066,6 +21094,8 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
               sideCautionMode: flipSideCautionMode,
               biasAlignmentStatus: 'ALIGNED',
               marketStructure: flipIndicators.marketStructure,
+              htfLotSizeModifier: effectiveFlipHtfLotMod,
+              htfContextLabel: flipHtfCtx?.contextLabel,
             },
           });
           liveLotAudit = flipLotAudit;
@@ -18076,11 +21106,14 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
               ? Number((liveAsk - flipSlPriceDist).toFixed(2))
               : Number((liveBid + flipSlPriceDist).toFixed(2));
 
-          const flipRes = await placeBrokerOrderBackend(gatewayUrl, apiKey, secretKey, accountId, {
-            type: pendingFlipDir,
-            volume: effectiveFlipLot,
-            sl: flipSlPrice,
-          });
+          const flipRes =
+            effectiveFlipLot <= 0
+              ? { ok: false, error: 'HTF Context Block: lot FLIP 0.00 (MN ADX > 30).' }
+              : await placeBrokerOrderBackend(gatewayUrl, apiKey, secretKey, accountId, {
+                  type: pendingFlipDir,
+                  volume: effectiveFlipLot,
+                  sl: flipSlPrice,
+                });
           if (flipRes.ok) {
             postMeetingFlipExecuted = true;
             engineState.flipTimestamps = [...engineState.flipTimestamps, now];
@@ -18094,14 +21127,16 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
             engineState.lastFlipInfo = `FLIP DOWN-TOP PASCA-RAPAT -> ${pendingFlipDir} (${effectiveFlipLot.toFixed(2)} Lot · Skor ${dtFlip.downTopScore}/${dtFlip.minRequiredScore} · ${dtFlip.structureTrigger}) @ ${new Date().toLocaleTimeString('id-ID')}`;
             const flipPosId = flipRes.orderId || `FLIP-${now}`;
             engineState.positionOpenedAt[flipPosId] = now;
-            newlyActivatedPositions.push({
+            const newFlipPositionObj = {
               id: flipPosId,
               direction: pendingFlipDir,
               openPrice: pendingFlipDir === 'BUY' ? liveAsk : liveBid,
               sl: flipSlPrice,
               tp: 0,
               volume: effectiveFlipLot,
-            });
+            };
+            newlyActivatedPositions.push(newFlipPositionObj);
+            allBrokerPositions.push(newFlipPositionObj as RingBrokerPosition);
             logs.push({
               division: '[4. FLIP TRIGGER]',
               message: `[KONDISI 3 · DOWN-TOP ADX M1→H4 + ${dtFlip.structureTrigger}] Pasca Rapat 30s: Eksekusi Market ${pendingFlipDir} ${effectiveFlipLot.toFixed(2)} Lot (Saldo Live Rp ${liveEquityIdr.toLocaleString('id-ID')}) | ${dtFlip.structureTriggerDetail} | SL Adaptif M1 -$${flipSlPriceDist.toFixed(2)} @ $${flipSlPrice.toFixed(2)}.`,
@@ -18194,7 +21229,7 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
         }
         logs.push({
           division: '[1. OCO SETUP]',
-          message: `[PERINTAH AI AUDITOR] Cooling Down aktif -> ${cancelledSet.size} pending OCO Stop dibatalkan otomatis agar tidak tereksekusi selama jeda.`,
+          message: `[PERINTAH AI AUDITOR] Cooling Down aktif -> ${cancelledSet.size} pending OCO (Limit/Stop) dibatalkan otomatis agar tidak tereksekusi selama jeda.`,
           type: 'warning',
         });
       }
@@ -18244,6 +21279,8 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
                 : 'NORMAL',
           biasAlignmentStatus: effectiveIndicators.biasAlignmentStatus,
           marketStructure: effectiveIndicators.marketStructure,
+          htfLotSizeModifier: effectiveIndicators.htfContextGuard?.lotSizeModifier,
+          htfContextLabel: effectiveIndicators.htfContextGuard?.contextLabel,
         },
       });
       const effectiveLotSize = liveLotAudit.finalLot;
@@ -18267,6 +21304,31 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
         shouldFlipSwitchOpenPosition: boolean;
       } => {
         const dt = indSnap.downTopFlip;
+        if (engineState.reverseTrailingActive) {
+          const heldSnapshot: ProactiveFlipScoutSnapshot = {
+            proactiveMode: 'STANDBY',
+            proactiveTriggered: false,
+            targetDirection: 'NONE',
+            targetBias: 'HOLD',
+            topDownBiasBeforeOverride: indSnap.effectiveBias,
+            overridesTopDown6Tf: false,
+            overrideGateQualified: false,
+            auditorVerdict: 'HELD',
+            auditorReason: 'FLIP dinonaktifkan. Reversal ditangani oleh Reverse Trailing (Meja 2/3).',
+            triggerEvidence: dt.structureTriggerDetail,
+            vetoAssessment: dt.proactiveScout?.vetoAssessment,
+          };
+          indSnap.downTopFlip = {
+            ...dt,
+            proactiveScout: heldSnapshot,
+          };
+          return {
+            snapshot: heldSnapshot,
+            approvedToCommandOco: false,
+            pendingMatchesTarget: false,
+            shouldFlipSwitchOpenPosition: false,
+          };
+        }
         const baseScout = dt.proactiveScout;
         const topDownBias = indSnap.effectiveBias;
         const targetBias: EffectiveDirectionalBias = dt.flipReady
@@ -18279,12 +21341,31 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
             ? 'BUY'
             : 'SELL'
           : 'NONE';
-        // Aturan Mutlak: FLIP Tim OCO DILARANG MELAWAN Bias aktif Tim OCO (termasuk saat Bias = HOLD)
+        // MODE SNIPER OVERRIDE GATE: Perketat ambang saat melawan tren aktif & wajibkan struktur kuat (CHoCH/MSS atau Sweep)
         const flipOpposesActiveOcoBias =
           dt.flipReady &&
           targetBias !== 'HOLD' &&
           (topDownBias === 'HOLD' || targetBias !== topDownBias);
-        const overrides6Tf = false;
+        const strongStructureTriggers: Array<DownTopFlipSnapshot['structureTrigger']> = [
+          'BOTH',
+          'CHOCH_MSS',
+          'LIQUIDITY_SWEEP',
+        ];
+        const hasStrongStructure = strongStructureTriggers.includes(dt.structureTrigger);
+        let requiredScore = 75;
+        let requiredExhaustion = 50;
+        if (flipOpposesActiveOcoBias) {
+          requiredScore = 82; // Naik dari 75 (Mode Sniper)
+          requiredExhaustion = 65; // Naik dari 50 (Mode Sniper)
+        }
+        const overrideGateQualified = Boolean(
+          baseScout?.overrideGateQualified &&
+            dt.downTopScore >= requiredScore &&
+            indSnap.pullbackReversal.exhaustionScore >= requiredExhaustion &&
+            dt.structureTrigger !== 'NONE' &&
+            (!flipOpposesActiveOcoBias || hasStrongStructure)
+        );
+        const overrides6Tf = Boolean(flipOpposesActiveOcoBias && overrideGateQualified);
         const proactiveMode: 'REVERSAL' | 'PULLBACK' | 'STANDBY' = !dt.flipReady
           ? 'STANDBY'
           : baseScout?.proactiveMode && baseScout.proactiveMode !== 'STANDBY'
@@ -18301,6 +21382,13 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
         const targetSidePaused =
           (targetBias === 'BULLISH' && meja2Cfg.cautionMode === 'PAUSE_SIDE') ||
           (targetBias === 'BEARISH' && meja3Cfg.cautionMode === 'PAUSE_SIDE');
+        const pendingHasLimitLeg = currentPendingList.some((po) =>
+          String(po.orderType || '').toUpperCase().includes('LIMIT')
+        );
+        const pendingHasStopLeg = currentPendingList.some((po) =>
+          String(po.orderType || '').toUpperCase().includes('STOP')
+        );
+        const pendingHasFullBracket = pendingHasLimitLeg && pendingHasStopLeg;
         const pendingMatchesTarget =
           currentPendingList.length > 0 &&
           targetDir !== 'NONE' &&
@@ -18311,7 +21399,8 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
           targetDir !== 'NONE' &&
           engineState.lastProactiveScoutDir === targetDir &&
           now - engineState.lastProactiveScoutOcoAt < 45_000 &&
-          currentPendingList.length > 0;
+          currentPendingList.length > 0 &&
+          pendingHasFullBracket;
         const activeOpenPos = buyPos || sellPos || null;
         const openPosAgeMs = activeOpenPos
           ? Math.max(0, now - (engineState.positionOpenedAt[activeOpenPos.id] ?? now))
@@ -18339,21 +21428,47 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
             synergy: indSnap.atrVolatilitySynergy,
             sessionClock: serverSessionClock,
             opposingWallPenalty: dt.opposingWallPenalty ?? 0,
+            overrideGateQualified,
+            auditorVerdict: overrideGateQualified ? 'OVERRIDE_REQUEST' : undefined,
+            exhaustionScore: indSnap.pullbackReversal.exhaustionScore,
+            htfContext: indSnap.htfContextGuard ?? null,
           });
 
+        const emitFlipSniperDashboardLog = (sniperMsg: string) => {
+          const sniperSig = `${sniperMsg.slice(0, 84)}|${Math.floor(now / 180_000)}`;
+          if (engineState.lastFlipSniperLogSig !== sniperSig) {
+            engineState.lastFlipSniperLogSig = sniperSig;
+            logs.push({
+              division: '[4. FLIP TRIGGER]',
+              message: sniperMsg,
+              type: 'warning',
+            });
+          }
+        };
+
         if (!dt.flipReady || targetDir === 'NONE' || !activeTeamParams.meja4Flip.flipEnabled) {
-          verdict = 'STANDBY';
+          verdict = dt.reason.includes('[FLIP SNIPER]') ? 'REJECTED_DANGEROUS_FLIP' : 'STANDBY';
           auditorReason = !activeTeamParams.meja4Flip.flipEnabled
             ? 'Meja 4 FLIP & Scout sedang dinonaktifkan oleh AI Auditor'
             : dt.reason;
-        } else if (flipOpposesActiveOcoBias) {
+          if (activeTeamParams.meja4Flip.flipEnabled && dt.reason.includes('[FLIP SNIPER]')) {
+            emitFlipSniperDashboardLog(dt.reason);
+          }
+        } else if (flipOpposesActiveOcoBias && !hasStrongStructure) {
+          verdict = 'REJECTED_DANGEROUS_FLIP';
+          approvedToCommandOco = false;
+          shouldFlipSwitchOpenPosition = false;
+          auditorReason = `[FLIP SNIPER] Ditolak: Melawan tren tapi struktur lemah (${dt.structureTrigger}). Wajib CHoCH/MSS atau Sweep.`;
+          emitFlipSniperDashboardLog(auditorReason);
+        } else if (flipOpposesActiveOcoBias && !overrideGateQualified) {
           verdict = 'REJECTED_DANGEROUS_FLIP';
           approvedToCommandOco = false;
           shouldFlipSwitchOpenPosition = false;
           auditorReason =
             topDownBias === 'HOLD'
-              ? `[BLOKIR FLIP LAWAN BIAS] FLIP ${targetBias} diblokir total karena Bias aktif Tim OCO sedang HOLD (netral).`
-              : `[BLOKIR FLIP LAWAN BIAS] FLIP ${targetBias} diblokir total karena berlawanan dengan Bias aktif Tim OCO (${topDownBias}).`;
+              ? `[FLIP SNIPER] Ditolak: FLIP ${targetBias} ditahan karena Bias aktif Tim OCO sedang HOLD & belum memenuhi Override Gate (Score ≥ ${requiredScore}, Exhaustion ≥ ${requiredExhaustion}, CHoCH/MSS atau Sweep).`
+              : `[FLIP SNIPER] Ditolak: FLIP ${targetBias} melawan Bias aktif Tim OCO (${topDownBias}) & belum memenuhi Override Gate (Score ≥ ${requiredScore}, Exhaustion ≥ ${requiredExhaustion}, CHoCH/MSS atau Sweep).`;
+          emitFlipSniperDashboardLog(auditorReason);
         } else if (teamOpsCounters.consecutiveFlipCount >= activeTeamParams.meja4Flip.maxConsecutiveFlips) {
           verdict = 'STANDBY';
           auditorReason = `Batas maxConsecutiveFlips (${teamOpsCounters.consecutiveFlipCount}/${activeTeamParams.meja4Flip.maxConsecutiveFlips}) tercapai — Meja 4 menahan override baru sesuai aturan Meja 7 hingga ada WIN/BE.`;
@@ -18389,7 +21504,7 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
         } else if (hasOpposingOpenPosition) {
           const maxFlipsPerHour = Math.max(3, activeTeamParams.meja4Flip.maxConsecutiveFlips * 2);
           if (openPosAgeMs < 30_000) {
-            verdict = 'STANDBY';
+            verdict = overrides6Tf ? 'OVERRIDE_REQUEST' : 'STANDBY';
             auditorReason = `Sinyal FLIP ${targetBias} (Down-Top ${dt.downTopScore}/${dt.minRequiredScore}) menunggu proteksi anti-whipsaw 30 detik (${Math.ceil((30_000 - openPosAgeMs) / 1000)}s lagi) sebelum Active FLIP Switch.`;
           } else if (engineState.flipTimestamps.length >= maxFlipsPerHour) {
             verdict = 'STANDBY';
@@ -18397,28 +21512,51 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
           } else {
             approvedToCommandOco = true;
             shouldFlipSwitchOpenPosition = true;
-            verdict = 'APPROVED_COMMAND_OCO';
-            auditorReason = `[AI INDICATOR VALID · ACTIVE FLIP SWITCH SEARAH BIAS] Analisa FLIP ${targetBias} searah Bias aktif Tim OCO (${topDownBias}) lolos (Down-Top ${dt.downTopScore}/${dt.minRequiredScore} · Risiko ${vetoAssessment.dangerScore}/${vetoAssessment.vetoThreshold}) → Menutup posisi Tim OCO lawan ${buyPos ? 'BUY' : 'SELL'} dan langsung menerbitkan Otorisasi Resmi ke Meja 1 untuk eksekusi ${bracketLabel}.`;
+            verdict = overrides6Tf ? 'APPROVED_OVERRIDE_OCO' : 'APPROVED_COMMAND_OCO';
+            auditorReason = overrides6Tf
+              ? `[MEJA 7 APPROVED_OVERRIDE_OCO · ACTIVE FLIP SWITCH] Override Gate FLIP ${targetBias} melawan Bias (${topDownBias}) disetujui Meja 7 via Pillar 2 (Down-Top ${dt.downTopScore}/${dt.minRequiredScore} · Exhaustion ${indSnap.pullbackReversal.exhaustionScore}% · Risiko ${vetoAssessment.dangerScore}/${vetoAssessment.vetoThreshold}) → Tutup posisi Tim OCO lawan ${buyPos ? 'BUY' : 'SELL'} & pasang ${bracketLabel}.`
+              : `[AI INDICATOR VALID · ACTIVE FLIP SWITCH SEARAH BIAS] Analisa FLIP ${targetBias} searah Bias aktif Tim OCO (${topDownBias}) lolos (Down-Top ${dt.downTopScore}/${dt.minRequiredScore} · Risiko ${vetoAssessment.dangerScore}/${vetoAssessment.vetoThreshold}) → Menutup posisi Tim OCO lawan ${buyPos ? 'BUY' : 'SELL'} dan langsung menerbitkan Otorisasi Resmi ke Meja 1 untuk eksekusi ${bracketLabel}.`;
           }
         } else if (hasAlignedOpenPosition) {
-          verdict = 'APPROVED_COMMAND_OCO';
+          verdict = overrides6Tf ? 'APPROVED_OVERRIDE_OCO' : 'APPROVED_COMMAND_OCO';
           auditorReason = `[AI INDICATOR VALID · KONFIRMASI RUNNER] Analisa FLIP ${targetBias} (Down-Top ${dt.downTopScore}/${dt.minRequiredScore}) searah posisi aktif ${buyPos ? 'Meja 2 BUY' : 'Meja 3 SELL'} → Mendukung runner berjalan.`;
-        } else if (pendingMatchesTarget || withinAntiChurnWindow) {
+        } else if ((pendingMatchesTarget && pendingHasFullBracket) || withinAntiChurnWindow) {
           verdict = 'HELD_SAME_DIRECTION';
           auditorReason = `OCO ${bracketLabel} sudah aktif searah laporan Meja 4 FLIP (${proactiveMode} ${targetBias}).`;
         } else {
           approvedToCommandOco = true;
-          verdict = 'APPROVED_COMMAND_OCO';
-          auditorReason = `[AI INDICATOR VALID · TERUSKAN KE OCO] Analisa FLIP ${targetBias} searah Bias aktif Tim OCO (${topDownBias}) dinyatakan VALID (Down-Top lolos ${dt.downTopScore}/${dt.minRequiredScore} · Risiko ${vetoAssessment.dangerScore}/${vetoAssessment.vetoThreshold}) → Memerintahkan Meja 1 eksekusi ${bracketLabel}.`;
+          verdict = overrides6Tf ? 'APPROVED_OVERRIDE_OCO' : 'APPROVED_COMMAND_OCO';
+          auditorReason = overrides6Tf
+            ? `[MEJA 7 APPROVED_OVERRIDE_OCO] Override Gate FLIP ${targetBias} melawan Bias (${topDownBias}) disetujui Meja 7 via Pillar 2 (Down-Top ${dt.downTopScore}/${dt.minRequiredScore} · Exhaustion ${indSnap.pullbackReversal.exhaustionScore}% · Risiko ${vetoAssessment.dangerScore}/${vetoAssessment.vetoThreshold}) → Memerintahkan Meja 1 eksekusi ${bracketLabel}.`
+            : `[AI INDICATOR VALID · TERUSKAN KE OCO] Analisa FLIP ${targetBias} searah Bias aktif Tim OCO (${topDownBias}) dinyatakan VALID (Down-Top lolos ${dt.downTopScore}/${dt.minRequiredScore} · Risiko ${vetoAssessment.dangerScore}/${vetoAssessment.vetoThreshold}) → Memerintahkan Meja 1 eksekusi ${bracketLabel}.`;
         }
 
+        if (
+          (verdict === 'APPROVED_OVERRIDE_OCO' || verdict === 'APPROVED_COMMAND_OCO') &&
+          indSnap.pullbackReversal.exhaustionScore >= 75 &&
+          indSnap.pullbackReversal.reversalDirection === targetBias &&
+          targetDir !== 'NONE'
+        ) {
+          const revSig = `${targetDir}|${Math.round(indSnap.pullbackReversal.exhaustionScore)}|${Math.floor(now / 180_000)}`;
+          if (engineState.lastReversalAlertOverrideLogSig !== revSig) {
+            engineState.lastReversalAlertOverrideLogSig = revSig;
+            logs.push({
+              division: '[7. AI INDICATOR]',
+              message: `[REVERSAL ALERT OVERRIDE] FLIP ${targetDir} diizinkan karena Exhaustion ${Math.round(indSnap.pullbackReversal.exhaustionScore)}/100 ≥ 75`,
+              type: 'success',
+            });
+          }
+        }
+
+        const allowDirection = !flipOpposesActiveOcoBias || overrideGateQualified;
         const snapshot: ProactiveFlipScoutSnapshot = {
           proactiveMode,
-          proactiveTriggered: dt.flipReady && !flipOpposesActiveOcoBias,
-          targetDirection: flipOpposesActiveOcoBias ? 'NONE' : targetDir,
-          targetBias: flipOpposesActiveOcoBias ? 'HOLD' : targetBias,
+          proactiveTriggered: dt.flipReady && allowDirection,
+          targetDirection: allowDirection ? targetDir : 'NONE',
+          targetBias: allowDirection ? targetBias : 'HOLD',
           topDownBiasBeforeOverride: topDownBias,
           overridesTopDown6Tf: overrides6Tf,
+          overrideGateQualified,
           auditorVerdict: verdict,
           auditorReason,
           triggerEvidence: dt.structureTriggerDetail,
@@ -18480,15 +21618,44 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
         }
       }
 
-      // 7. KONDISI 1: POSISI BUY TERBUKA (Netting + Auto-SL/Close Adaptif ADX M1 + Sabar BE + Step Trailing Meja 2 — TERISOLASI dari posisi Tim ICT)
+      // 7. KONDISI 1: POSISI BUY TERBUKA (Netting + Pending Reverse Trailing ADX M15>=22 + Auto-SL/Close Adaptif ADX M1 + Sabar BE + Step Trailing Meja 2 — TERISOLASI dari posisi Tim ICT)
       if (buyPos && !isRingSquadBrokerPosition(buyPos)) {
         engineState.pendingReanalyzeUntil = 0;
         nextCondition = 'KONDISI_1_BUY_TRAIL';
         nextActiveDesk = 2;
         nextStatusLabel = `KONDISI 1: BUY STEP TRAIL @ $${buyPos.openPrice.toFixed(2)}`;
 
-        // Full OCO Netting: saat BUY aktif (baik dari BUY LIMIT maupun BUY STOP), hapus SEMUA pending order tersisa agar eksposur tetap tunggal
-        const remainingPendingsOnBuy = [...pendingOrders];
+        const posLot = Math.max(0.01, Number(buyPos.volume) || effectiveLotSize || 0.01);
+        const adxM15Now = effectiveIndicators.adxM15 ?? 0;
+        const usePendingReverseTrailing =
+          engineState.reverseTrailingActive && adxM15Now >= REVERSE_TRIGGERS_ADX_GATE;
+
+        if (!usePendingReverseTrailing) {
+          engineState.reverseTrailToken = null;
+          await cancelReverseTrailingPendingOrders(
+            buyPos,
+            `ADX M15 (${adxM15Now.toFixed(1)}) < ${REVERSE_TRIGGERS_ADX_GATE} (Sideways): membatalkan SELL_STOP trailing & kembali ke SL statis/trailing biasa untuk BUY #${buyPos.id}.`
+          );
+        }
+
+        // Full OCO Netting: saat BUY aktif, pertahankan maksimal 1 SELL_STOP Reverse Trailing (bila ADX M15 >= 22), hapus semua pending order lain agar eksposur tetap tunggal
+        const keptBuyReverseOrder = usePendingReverseTrailing
+          ? pendingOrders.find(
+              (po) =>
+                Boolean(engineState.reverseTrailingPendingOrders[po.id]) &&
+                po.orderType === 'SELL_STOP' &&
+                (!po.symbol || String(po.symbol).toUpperCase().includes('XAUUSD')) &&
+                Math.abs(Number(po.volume || 0.01) - posLot) < 0.0001
+            ) ||
+            pendingOrders.find(
+              (po) =>
+                po.orderType === 'SELL_STOP' &&
+                (!po.symbol || String(po.symbol).toUpperCase().includes('XAUUSD')) &&
+                Math.abs(Number(po.volume || 0.01) - posLot) < 0.0001
+            )
+          : undefined;
+        const keptBuyReverseOrderId = keptBuyReverseOrder?.id;
+        const remainingPendingsOnBuy = pendingOrders.filter((po) => po.id !== keptBuyReverseOrderId);
         if (remainingPendingsOnBuy.length > 0) {
           const cancelResults = await Promise.all(
             remainingPendingsOnBuy.map((po) => cancelBrokerPendingBackend(gatewayUrl, apiKey, secretKey, accountId, po.id))
@@ -18500,6 +21667,7 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
               cancelledSet.add(po.id);
               cancelledPendingIds.push(po.id);
               delete engineState.pendingOrderTimestamps[po.id];
+              delete engineState.reverseTrailingPendingOrders[po.id];
               removeOrderFromActivePendingConfig(engineState, po.id);
               logs.push({
                 division: '[2. BUY TRAIL]',
@@ -18510,20 +21678,75 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
           });
           if (cancelledSet.size > 0) {
             pendingOrders = pendingOrders.filter((po) => !cancelledSet.has(po.id));
-            if (pendingOrders.length === 0) {
+            if (pendingOrders.length === 0 || (keptBuyReverseOrderId && pendingOrders.length === 1 && pendingOrders[0].id === keptBuyReverseOrderId)) {
               engineState.lastOcoPlacedAt = 0;
               engineState.pendingOcoBias = undefined;
               engineState.activePendingConfig = null;
             }
           }
+        } else if (keptBuyReverseOrderId) {
+          engineState.lastOcoPlacedAt = 0;
+          engineState.pendingOcoBias = undefined;
+          engineState.activePendingConfig = null;
         }
 
         const profitUsdDist = liveBid - buyPos.openPrice;
-        const posLot = Math.max(0.01, Number(buyPos.volume) || effectiveLotSize || 0.01);
         const floatingPnlUsd = Number((profitUsdDist * posLot * 100).toFixed(2));
         const posOpenedAtMs = engineState.positionOpenedAt[buyPos.id] ?? now;
         const posAgeMs = Math.max(0, now - posOpenedAtMs);
         const buyCutLossTimeoutMs = meja2Cfg.cutLossDelaySec * 1000;
+
+        if (profitUsdDist >= 0) {
+          const prevPeakBuy = engineState.peakProfitUsdByPosId[buyPos.id] ?? 0;
+          if (profitUsdDist > prevPeakBuy) {
+            engineState.peakProfitUsdByPosId[buyPos.id] = Number(profitUsdDist.toFixed(2));
+          }
+        }
+
+        const buyProfitCtrl = computeDynamicProfitControls({
+          direction: 'BUY',
+          posLot,
+          sideCfg: meja2Cfg,
+          indicators: effectiveIndicators,
+          liveSpread,
+          minStopLevel,
+          partialAlreadyTaken: Boolean(engineState.partialTpTakenByPosId[buyPos.id]),
+          posAgeSec: Math.floor(posAgeMs / 1000),
+          profitUsdDist,
+        });
+        engineState.profitRuntime = {
+          ...engineState.profitRuntime,
+          trailRegime: buyProfitCtrl.trailRegime,
+          effectiveTrailStepUsd: buyProfitCtrl.effectiveTrailStepUsd,
+          smartBeThresholdUsd: buyProfitCtrl.smartBeThresholdUsd,
+          effectiveBeLockBufferUsd: buyProfitCtrl.effectiveBeLockBufferUsd,
+          partialTpStatus: buyProfitCtrl.partialTpStatus,
+          partialTpTargetDistUsd: buyProfitCtrl.partialTpTargetDistUsd,
+          beTrailGate: buyProfitCtrl.beTrailGate,
+          earlyWarningTightened: buyProfitCtrl.earlyWarningTightened,
+          earlyWarningReason: buyProfitCtrl.earlyWarningMessage || undefined,
+          reverseTrailingActive: engineState.reverseTrailingActive,
+          reverseTrailingAdxGate: REVERSE_TRIGGERS_ADX_GATE,
+          reverseTrailToken: engineState.reverseTrailToken,
+        };
+        if (buyProfitCtrl.earlyWarningTightened && buyProfitCtrl.earlyWarningMessage) {
+          const prevSensorLogBuy = engineState.lastM1M5SensorLogByPosId[buyPos.id];
+          if (
+            !prevSensorLogBuy ||
+            now - prevSensorLogBuy.at >= 30_000 ||
+            Math.abs(prevSensorLogBuy.stepUsd - buyProfitCtrl.effectiveTrailStepUsd) >= 0.05
+          ) {
+            engineState.lastM1M5SensorLogByPosId[buyPos.id] = {
+              at: now,
+              stepUsd: buyProfitCtrl.effectiveTrailStepUsd,
+            };
+            logs.push({
+              division: '[M1/M5 SENSOR]',
+              message: buyProfitCtrl.earlyWarningMessage,
+              type: 'info',
+            });
+          }
+        }
 
         if (profitUsdDist < 0) {
           const floatingLossUsd = Math.abs(floatingPnlUsd);
@@ -18542,6 +21765,11 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
               teamOpsCounters.buyCutLossMinusCount += 1;
               teamOpsCounters.updatedAt = new Date().toISOString();
               engineState.autoClosedTimestamps[buyPos.id] = now;
+              await cancelReverseTrailingPendingOrders(
+                buyPos,
+                `Emergency Auto-Close BUY #${buyPos.id}: membatalkan SELL_STOP reverse trailing.`
+              );
+              engineState.reverseTrailToken = null;
               nextCondition = 'IDLE';
               nextStatusLabel = `AUTO-CLOSE BUY >$${maxAdaptiveLossUsd.toFixed(2)} USD (SL ADAPTIF M1 $${adaptiveSlDist.toFixed(2)})`;
               engineState.lastBeStatus = `Auto-Close BUY loss -$${floatingLossUsd.toFixed(2)} USD (> SL Adaptif M1 $${maxAdaptiveLossUsd.toFixed(2)})`;
@@ -18556,6 +21784,7 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
                 subMessage: `BUY #${buyPos.id} ditutup adaptif ADX(M1) ${effectiveIndicators.adxM1.toFixed(1)} (-$${floatingLossUsd.toFixed(2)} USD).`,
                 tag: `[MEJA 2 // SL ADAPTIF M1 -$${adaptiveSlDist.toFixed(2)}]`,
               });
+              buyPos = undefined;
             } else {
               teamOpsCounters.brokerErrorCount += 1;
               lastError = closeRes.error || 'Gagal Auto-Close BUY SL Adaptif M1';
@@ -18565,7 +21794,7 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
                 type: 'error',
               });
             }
-          } else if (posAgeMs >= buyCutLossTimeoutMs && !alreadyProtectedAtBe) {
+          } else if (!usePendingReverseTrailing && posAgeMs >= buyCutLossTimeoutMs && !alreadyProtectedAtBe) {
             const safeMinusSl = Number(Math.min(targetMinusSl, liveBid - minStopLevel).toFixed(2));
             const needs3mSl = buyPos.sl === 0 || Math.abs(buyPos.sl - safeMinusSl) >= 0.15;
             if (needs3mSl && safeMinusSl < liveBid) {
@@ -18589,235 +21818,251 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
                 lastError = slRes.error || 'Gagal pasang Auto-SL BUY';
               }
             }
-          } else if (!alreadyProtectedAtBe) {
+          } else if (!usePendingReverseTrailing && !alreadyProtectedAtBe) {
             const rem3mSec = Math.max(1, Math.ceil((buyCutLossTimeoutMs - posAgeMs) / 1000));
             engineState.lastBeStatus = `BUY Minus (-$${floatingLossUsd.toFixed(2)} USD) · SL Adaptif M1 -$${adaptiveSlDist.toFixed(2)} dalam ${Math.floor(rem3mSec / 60)}:${String(rem3mSec % 60).padStart(2, '0')}`;
           }
-        } else {
-          // Track peak favorable excursion for AI Auditor Runner Capture Ratio
-          const prevPeakBuy = engineState.peakProfitUsdByPosId[buyPos.id] ?? 0;
-          if (profitUsdDist > prevPeakBuy) {
-            engineState.peakProfitUsdByPosId[buyPos.id] = Number(profitUsdDist.toFixed(2));
-          }
+        }
 
-          const buyProfitCtrl = computeDynamicProfitControls({
-            direction: 'BUY',
-            posLot,
-            sideCfg: meja2Cfg,
-            indicators: effectiveIndicators,
-            liveSpread,
-            minStopLevel,
-            partialAlreadyTaken: Boolean(engineState.partialTpTakenByPosId[buyPos.id]),
-            posAgeSec: Math.floor(posAgeMs / 1000),
-            profitUsdDist,
-          });
-          engineState.profitRuntime = {
-            ...engineState.profitRuntime,
-            trailRegime: buyProfitCtrl.trailRegime,
-            effectiveTrailStepUsd: buyProfitCtrl.effectiveTrailStepUsd,
-            smartBeThresholdUsd: buyProfitCtrl.smartBeThresholdUsd,
-            partialTpStatus: buyProfitCtrl.partialTpStatus,
-            partialTpTargetDistUsd: buyProfitCtrl.partialTpTargetDistUsd,
-            beTrailGate: buyProfitCtrl.beTrailGate,
-          };
-
-          // 1) SMART BE ADAPTIF M1 + GERBANG SABAR AI (Waktu + ADX + DI_Diff + Wewenang AI)
-          const entrySl = Number((buyPos.openPrice + meja2Cfg.beLockBufferUsd).toFixed(2));
-          const needsSmartBe = buyPos.sl === 0 || buyPos.sl < entrySl - 0.005;
-          if (needsSmartBe && profitUsdDist >= buyProfitCtrl.smartBeThresholdUsd) {
-            if (!buyProfitCtrl.beTrailGate.allowed) {
-              engineState.lastBeStatus = `BUY Sabar BE: ${buyProfitCtrl.beTrailGate.statusReason}`;
-            } else {
-              const beRes = await modifySlWithInstantBeRetryBackend(
-                gatewayUrl,
-                apiKey,
-                secretKey,
-                accountId,
-                buyPos.id,
-                entrySl,
-                'BUY',
-                buyPos.sl,
-                liveBid,
-                liveAsk,
-                minStopLevel
-              );
-              if (beRes.ok && typeof beRes.appliedSl === 'number') {
-                audioEvents.slMovedBe = true;
-                buyPos.sl = beRes.appliedSl;
-                engineState.lastBeStatus = beRes.usedPointFallback
-                  ? `BUY SMART BE (Min Point Broker) @ $${beRes.appliedSl.toFixed(2)}`
-                  : `BUY SMART BE @ $${entrySl.toFixed(2)} (+$${meja2Cfg.beLockBufferUsd.toFixed(2)} · ${buyProfitCtrl.beTrailGate.authorityMode})`;
-                logs.push({
-                  division: '[2. BUY TRAIL]',
-                  message: `SMART BE BUY aktif (${buyProfitCtrl.beTrailGate.statusReason} · Profit +$${profitUsdDist.toFixed(2)}): SL = $${beRes.appliedSl.toFixed(2)}`,
-                  type: 'success',
-                });
-              } else if (profitUsdDist >= minStopLevel) {
-                lastError = beRes.error || 'Gagal Smart BE BUY';
-                engineState.lastBeStatus = `Smart BE ditolak: ${lastError}`;
-              }
-            }
-          } else if (needsSmartBe) {
-            engineState.lastBeStatus = `Menunggu Smart BE BUY (+$${profitUsdDist.toFixed(2)} / $${buyProfitCtrl.smartBeThresholdUsd.toFixed(2)})`;
-          }
-
-          // 2) PARTIAL TP 50% (Otomatis saat target tercapai ATAU AI Indicator mendeteksi Pullback/Reversal/BSL Sweep!)
-          const buyShouldPartialTp =
-            !engineState.partialTpTakenByPosId[buyPos.id] &&
-            ((meja2Cfg.partialTpEnabled && profitUsdDist >= buyProfitCtrl.partialTpTargetDistUsd) ||
-              buyProfitCtrl.aiTriggeredPartialTp50);
-          if (buyShouldPartialTp) {
-            if (buyProfitCtrl.aiTriggeredPartialTp50) {
-              logs.push({
-                division: '[2. BUY TRAIL]',
-                message: `[PERINTAH AI INDICATOR TP] ${buyProfitCtrl.aiTpTriggerReason} — mengeksekusi Partial TP 50% + Tight Trail BUY #${buyPos.id} di +$${profitUsdDist.toFixed(2)}!`,
-                type: 'cyber',
-              });
-            }
-            if (posLot >= 0.02) {
-              const closeVol = Math.max(0.01, Math.floor(posLot * 0.5 * 100) / 100);
-              if (posLot - closeVol >= 0.01) {
-                const ptRes = await partialCloseBrokerPositionBackend(
+        if (buyPos) {
+          if (usePendingReverseTrailing) {
+            await manageReverseTrailingPendingOrder(buyPos, pendingOrders, buyProfitCtrl.effectiveTrailStepUsd);
+            engineState.lastBeStatus = `Pending Reverse Trailing Aktif (SELL_STOP · ADX M15 ${adxM15Now.toFixed(1)} >= ${REVERSE_TRIGGERS_ADX_GATE})`;
+            nextStatusLabel = `KONDISI 1: BUY REVERSE TRAIL @ $${buyPos.openPrice.toFixed(2)} (ADX M15 ${adxM15Now.toFixed(1)})`;
+          } else if (profitUsdDist >= 0) {
+            // 1) SMART BE ADAPTIF M1 (Buffer Dinamis min($1.20, max($0.60, 0.3x ATR M1))) + GERBANG SABAR AI (240s)
+            const buyBeBufferUsd = buyProfitCtrl.effectiveBeLockBufferUsd;
+            const entrySl = Number((buyPos.openPrice + buyBeBufferUsd).toFixed(2));
+            const needsSmartBe = buyPos.sl === 0 || buyPos.sl < entrySl - 0.005;
+            if (needsSmartBe && profitUsdDist >= buyProfitCtrl.smartBeThresholdUsd) {
+              if (!buyProfitCtrl.beTrailGate.allowed) {
+                engineState.lastBeStatus = `BUY Sabar BE: ${buyProfitCtrl.beTrailGate.statusReason}`;
+              } else {
+                const beRes = await modifySlWithInstantBeRetryBackend(
                   gatewayUrl,
                   apiKey,
                   secretKey,
                   accountId,
                   buyPos.id,
-                  closeVol
+                  entrySl,
+                  'BUY',
+                  buyPos.sl,
+                  liveBid,
+                  liveAsk,
+                  minStopLevel
                 );
-                if (ptRes.ok) {
-                  engineState.partialTpTakenByPosId[buyPos.id] = true;
-                  engineState.profitRuntime.partialTpStatus = 'EXECUTED_50PCT';
-                  teamOpsCounters.buyPartialTpCount += 1;
-                  teamOpsCounters.updatedAt = new Date().toISOString();
+                if (beRes.ok && typeof beRes.appliedSl === 'number') {
                   audioEvents.slMovedBe = true;
-                  const realizedPartialUsd = Number((profitUsdDist * closeVol * 100).toFixed(2));
+                  buyPos.sl = beRes.appliedSl;
+                  engineState.lastBeStatus = beRes.usedPointFallback
+                    ? `BUY SMART BE (Min Point Broker) @ $${beRes.appliedSl.toFixed(2)}`
+                    : `BUY SMART BE @ $${entrySl.toFixed(2)} (+$${buyBeBufferUsd.toFixed(2)} · ${buyProfitCtrl.beTrailGate.authorityMode})`;
                   logs.push({
                     division: '[2. BUY TRAIL]',
-                    message: `[PARTIAL TP 50%] Menutup ${closeVol.toFixed(2)} dari ${posLot.toFixed(2)} lot BUY #${buyPos.id} di +$${profitUsdDist.toFixed(2)} (Est +$${realizedPartialUsd.toFixed(2)} USD). Sisa ${(posLot - closeVol).toFixed(2)} lot lanjut Dynamic ADX Runner!`,
+                    message: `SMART BE BUY aktif (${buyProfitCtrl.beTrailGate.statusReason} · Profit +$${profitUsdDist.toFixed(2)}): SL = $${beRes.appliedSl.toFixed(2)}`,
                     type: 'success',
                   });
-                  toasts.push({
-                    type: 'TP',
-                    message: `PARTIAL TP 50% BUY (+$${realizedPartialUsd.toFixed(2)} USD)`,
-                    subMessage: `${closeVol.toFixed(2)} lot dikunci di +$${profitUsdDist.toFixed(2)}; runner ${(posLot - closeVol).toFixed(2)} lot aktif.`,
-                    tag: '[MEJA 2 // PARTIAL TP]',
-                  });
-                  // Jaminan Runner Bebas Risiko: segera amankan SL sisa 50% minimal di BE pasca Partial TP 50%
-                  if (buyPos.sl === 0 || buyPos.sl < entrySl - 0.005) {
-                    const postPartialBeRes = await modifySlWithInstantBeRetryBackend(
-                      gatewayUrl,
-                      apiKey,
-                      secretKey,
-                      accountId,
-                      buyPos.id,
-                      entrySl,
-                      'BUY',
-                      buyPos.sl,
-                      liveBid,
-                      liveAsk,
-                      minStopLevel
-                    );
-                    if (postPartialBeRes.ok && typeof postPartialBeRes.appliedSl === 'number') {
-                      buyPos.sl = postPartialBeRes.appliedSl;
-                      engineState.lastBeStatus = `BUY RISK-FREE RUNNER BE @ $${postPartialBeRes.appliedSl.toFixed(2)} (Pasca Partial TP 50%)`;
-                      logs.push({
-                        division: '[2. BUY TRAIL]',
-                        message: `[RUNNER BEBAS RISIKO] Pasca Partial TP 50% BUY #${buyPos.id} -> SL sisa ${(posLot - closeVol).toFixed(2)} lot otomatis dikunci ke BE $${postPartialBeRes.appliedSl.toFixed(2)}.`,
-                        type: 'success',
-                      });
-                    }
-                  }
-                } else {
-                  teamOpsCounters.brokerErrorCount += 1;
-                  logs.push({
-                    division: '[2. BUY TRAIL]',
-                    message: `Partial TP 50% BUY #${buyPos.id} ditolak broker (${ptRes.error || 'unknown'}), beralih ke Dynamic ADX Trail penuh.`,
-                    type: 'warning',
-                  });
+                } else if (profitUsdDist >= minStopLevel) {
+                  lastError = beRes.error || 'Gagal Smart BE BUY';
+                  engineState.lastBeStatus = `Smart BE ditolak: ${lastError}`;
                 }
               }
-            } else {
-              // Fallback aman untuk lot minimum 0.01: kunci profit awal tanpa tutup tiket
-              engineState.partialTpTakenByPosId[buyPos.id] = true;
-              engineState.profitRuntime.partialTpStatus = 'SINGLE_TICKET_001';
-              const earlyLockSl = Number(
-                Math.min(
-                  liveBid - minStopLevel,
-                  buyPos.openPrice + Math.max(0.45, buyProfitCtrl.partialTpTargetDistUsd * 0.35)
-                ).toFixed(2)
-              );
-              if (earlyLockSl > buyPos.openPrice && earlyLockSl > buyPos.sl + 0.05) {
-                const lkRes = await modifyBrokerSlBackend(gatewayUrl, apiKey, secretKey, accountId, buyPos.id, earlyLockSl);
-                if (lkRes.ok) {
-                  buyPos.sl = earlyLockSl;
-                  audioEvents.slMovedBe = true;
-                  logs.push({
-                    division: '[2. BUY TRAIL]',
-                    message: `[SINGLE-TICKET 0.01 LOCK] Target Partial TP (+$${buyProfitCtrl.partialTpTargetDistUsd.toFixed(2)}) tercapai -> Kunci SL awal di $${earlyLockSl.toFixed(2)} & biarkan Dynamic ADX Runner berjalan.`,
-                    type: 'success',
-                  });
-                }
-              }
+            } else if (needsSmartBe) {
+              engineState.lastBeStatus = `Menunggu Smart BE BUY (+$${profitUsdDist.toFixed(2)} / $${buyProfitCtrl.smartBeThresholdUsd.toFixed(2)})`;
             }
-          }
 
-          // 3) DYNAMIC ADX MOMENTUM TRAILING RUNNER Meja 2 + GERBANG SABAR AI (Jangan terburu-buru geser SL+)
-          const buyStepSize = buyProfitCtrl.effectiveTrailStepUsd;
-          if (!buyProfitCtrl.beTrailGate.allowed) {
-            engineState.lastTrailStatus = `BUY Sabar Trail (${buyProfitCtrl.beTrailGate.authorityMode}): ${buyProfitCtrl.beTrailGate.statusReason}`;
-          } else if (profitUsdDist >= buyStepSize) {
-            let desiredSl: number;
-            if (buyProfitCtrl.trailRegime === 'EXHAUSTION_TIGHT') {
-              // Rapat langsung di belakang harga saat ADX M1/M5 jenuh agar profit runner tidak tergerus balik
-              desiredSl = Number((liveBid - Math.max(minStopLevel + 0.15, buyStepSize)).toFixed(2));
-            } else {
-              const steps = Math.floor(profitUsdDist / buyStepSize);
-              const buyLockFactor = clampServerNumber(meja2Cfg.trailLockFactor, 0.4, 0.25, 0.65, 2);
-              const lockedOffset =
-                steps === 1
-                  ? Math.max(0.45, Number((buyStepSize * buyLockFactor).toFixed(2)))
-                  : Number(
-                      (
-                        (steps - 1) * buyStepSize +
-                        buyStepSize * Math.max(0.2, Number((buyLockFactor * 0.75).toFixed(2)))
-                      ).toFixed(2)
-                    );
-              desiredSl = Number((buyPos.openPrice + lockedOffset).toFixed(2));
-            }
-            const safeTrailTarget = Number(Math.min(desiredSl, liveBid - minStopLevel).toFixed(2));
-            if (safeTrailTarget > buyPos.openPrice && safeTrailTarget > buyPos.sl + 0.05) {
-              const trRes = await modifyBrokerSlBackend(gatewayUrl, apiKey, secretKey, accountId, buyPos.id, safeTrailTarget);
-              if (trRes.ok) {
-                audioEvents.slMovedBe = true;
-                buyPos.sl = safeTrailTarget;
-                engineState.lastTrailStatus = `BUY ${buyProfitCtrl.trailRegime} (Step $${buyStepSize.toFixed(2)}) -> SL $${safeTrailTarget.toFixed(2)} (+$${(safeTrailTarget - buyPos.openPrice).toFixed(2)})`;
+            // 2) PARTIAL TP 50% (Otomatis saat target tercapai ATAU AI Indicator mendeteksi Pullback/Reversal/BSL Sweep!)
+            const buyShouldPartialTp =
+              !engineState.partialTpTakenByPosId[buyPos.id] &&
+              ((meja2Cfg.partialTpEnabled && profitUsdDist >= buyProfitCtrl.partialTpTargetDistUsd) ||
+                buyProfitCtrl.aiTriggeredPartialTp50);
+            if (buyShouldPartialTp) {
+              if (buyProfitCtrl.aiTriggeredPartialTp50) {
                 logs.push({
                   division: '[2. BUY TRAIL]',
-                  message: `Dynamic ADX Trail BUY [${buyProfitCtrl.trailRegime}] (Profit +$${profitUsdDist.toFixed(2)} · Step $${buyStepSize.toFixed(2)}): SL dikunci di $${safeTrailTarget.toFixed(2)} (+$${(safeTrailTarget - buyPos.openPrice).toFixed(2)} dari Entry)`,
-                  type: 'success',
+                  message: `[PERINTAH AI INDICATOR TP] ${buyProfitCtrl.aiTpTriggerReason} — mengeksekusi Partial TP 50% + Tight Trail BUY #${buyPos.id} di +$${profitUsdDist.toFixed(2)}!`,
+                  type: 'cyber',
                 });
+              }
+              if (posLot >= 0.02) {
+                const closeVol = Math.max(0.01, Math.floor(posLot * 0.5 * 100) / 100);
+                if (posLot - closeVol >= 0.01) {
+                  const ptRes = await partialCloseBrokerPositionBackend(
+                    gatewayUrl,
+                    apiKey,
+                    secretKey,
+                    accountId,
+                    buyPos.id,
+                    closeVol
+                  );
+                  if (ptRes.ok) {
+                    engineState.partialTpTakenByPosId[buyPos.id] = true;
+                    engineState.profitRuntime.partialTpStatus = 'EXECUTED_50PCT';
+                    teamOpsCounters.buyPartialTpCount += 1;
+                    teamOpsCounters.updatedAt = new Date().toISOString();
+                    audioEvents.slMovedBe = true;
+                    const realizedPartialUsd = Number((profitUsdDist * closeVol * 100).toFixed(2));
+                    logs.push({
+                      division: '[2. BUY TRAIL]',
+                      message: `[PARTIAL TP 50%] Menutup ${closeVol.toFixed(2)} dari ${posLot.toFixed(2)} lot BUY #${buyPos.id} di +$${profitUsdDist.toFixed(2)} (Est +$${realizedPartialUsd.toFixed(2)} USD). Sisa ${(posLot - closeVol).toFixed(2)} lot lanjut Dynamic ADX Runner!`,
+                      type: 'success',
+                    });
+                    toasts.push({
+                      type: 'TP',
+                      message: `PARTIAL TP 50% BUY (+$${realizedPartialUsd.toFixed(2)} USD)`,
+                      subMessage: `${closeVol.toFixed(2)} lot dikunci di +$${profitUsdDist.toFixed(2)}; runner ${(posLot - closeVol).toFixed(2)} lot aktif.`,
+                      tag: '[MEJA 2 // PARTIAL TP]',
+                    });
+                    if (buyPos.sl === 0 || buyPos.sl < entrySl - 0.005) {
+                      const postPartialBeRes = await modifySlWithInstantBeRetryBackend(
+                        gatewayUrl,
+                        apiKey,
+                        secretKey,
+                        accountId,
+                        buyPos.id,
+                        entrySl,
+                        'BUY',
+                        buyPos.sl,
+                        liveBid,
+                        liveAsk,
+                        minStopLevel
+                      );
+                      if (postPartialBeRes.ok && typeof postPartialBeRes.appliedSl === 'number') {
+                        buyPos.sl = postPartialBeRes.appliedSl;
+                        engineState.lastBeStatus = `BUY RISK-FREE RUNNER BE @ $${postPartialBeRes.appliedSl.toFixed(2)} (Pasca Partial TP 50%)`;
+                        logs.push({
+                          division: '[2. BUY TRAIL]',
+                          message: `[RUNNER BEBAS RISIKO] Pasca Partial TP 50% BUY #${buyPos.id} -> SL sisa ${(posLot - closeVol).toFixed(2)} lot otomatis dikunci ke BE $${postPartialBeRes.appliedSl.toFixed(2)}.`,
+                          type: 'success',
+                        });
+                      }
+                    }
+                  } else {
+                    teamOpsCounters.brokerErrorCount += 1;
+                    logs.push({
+                      division: '[2. BUY TRAIL]',
+                      message: `Partial TP 50% BUY #${buyPos.id} ditolak broker (${ptRes.error || 'unknown'}), beralih ke Dynamic ADX Trail penuh.`,
+                      type: 'warning',
+                    });
+                  }
+                }
               } else {
-                teamOpsCounters.brokerErrorCount += 1;
-                lastError = trRes.error || 'Gagal Dynamic ADX Trail SL BUY';
+                engineState.partialTpTakenByPosId[buyPos.id] = true;
+                engineState.profitRuntime.partialTpStatus = 'SINGLE_TICKET_001';
+                const earlyLockSl = Number(
+                  Math.min(
+                    liveBid - minStopLevel,
+                    buyPos.openPrice + Math.max(0.45, buyProfitCtrl.partialTpTargetDistUsd * 0.35)
+                  ).toFixed(2)
+                );
+                if (earlyLockSl > buyPos.openPrice && earlyLockSl > buyPos.sl + 0.05) {
+                  const lkRes = await modifyBrokerSlBackend(gatewayUrl, apiKey, secretKey, accountId, buyPos.id, earlyLockSl);
+                  if (lkRes.ok) {
+                    buyPos.sl = earlyLockSl;
+                    audioEvents.slMovedBe = true;
+                    logs.push({
+                      division: '[2. BUY TRAIL]',
+                      message: `[SINGLE-TICKET 0.01 LOCK] Target Partial TP (+$${buyProfitCtrl.partialTpTargetDistUsd.toFixed(2)}) tercapai -> Kunci SL awal di $${earlyLockSl.toFixed(2)} & biarkan Dynamic ADX Runner berjalan.`,
+                      type: 'success',
+                    });
+                  }
+                }
+              }
+            }
+
+            // 3) DYNAMIC ADX MOMENTUM TRAILING RUNNER Meja 2 + GERBANG SABAR AI
+            const buyStepSize = buyProfitCtrl.effectiveTrailStepUsd;
+            if (!buyProfitCtrl.beTrailGate.allowed) {
+              engineState.lastTrailStatus = `BUY Sabar Trail (${buyProfitCtrl.beTrailGate.authorityMode}): ${buyProfitCtrl.beTrailGate.statusReason}`;
+            } else if (profitUsdDist >= buyStepSize) {
+              let desiredSl: number;
+              if (buyProfitCtrl.trailRegime === 'EXHAUSTION_TIGHT') {
+                desiredSl = Number((liveBid - Math.max(minStopLevel + 0.15, buyStepSize)).toFixed(2));
+              } else {
+                const steps = Math.floor(profitUsdDist / buyStepSize);
+                const buyLockFactor = clampServerNumber(meja2Cfg.trailLockFactor, 0.4, 0.25, 0.65, 2);
+                const lockedOffset =
+                  steps === 1
+                    ? Math.max(0.45, Number((buyStepSize * buyLockFactor).toFixed(2)))
+                    : Number(
+                        (
+                          (steps - 1) * buyStepSize +
+                          buyStepSize * Math.max(0.2, Number((buyLockFactor * 0.75).toFixed(2)))
+                        ).toFixed(2)
+                      );
+                desiredSl = Number((buyPos.openPrice + lockedOffset).toFixed(2));
+              }
+              const safeTrailTarget = Number(Math.min(desiredSl, liveBid - minStopLevel).toFixed(2));
+              if (safeTrailTarget > buyPos.openPrice && safeTrailTarget > buyPos.sl + 0.05) {
+                const trRes = await modifyBrokerSlBackend(gatewayUrl, apiKey, secretKey, accountId, buyPos.id, safeTrailTarget);
+                if (trRes.ok) {
+                  audioEvents.slMovedBe = true;
+                  buyPos.sl = safeTrailTarget;
+                  engineState.lastTrailStatus = `BUY ${buyProfitCtrl.trailRegime} (Step $${buyStepSize.toFixed(2)}) -> SL $${safeTrailTarget.toFixed(2)} (+$${(safeTrailTarget - buyPos.openPrice).toFixed(2)})`;
+                  logs.push({
+                    division: '[2. BUY TRAIL]',
+                    message: `Dynamic ADX Trail BUY [${buyProfitCtrl.trailRegime}] (Profit +$${profitUsdDist.toFixed(2)} · Step $${buyStepSize.toFixed(2)}): SL dikunci di $${safeTrailTarget.toFixed(2)} (+$${(safeTrailTarget - buyPos.openPrice).toFixed(2)} dari Entry)`,
+                    type: 'success',
+                  });
+                } else {
+                  teamOpsCounters.brokerErrorCount += 1;
+                  lastError = trRes.error || 'Gagal Dynamic ADX Trail SL BUY';
+                }
+              } else {
+                engineState.lastTrailStatus = `BUY ${buyProfitCtrl.trailRegime} terkunci di $${buyPos.sl.toFixed(2)} (Step $${buyStepSize.toFixed(2)})`;
               }
             } else {
-              engineState.lastTrailStatus = `BUY ${buyProfitCtrl.trailRegime} terkunci di $${buyPos.sl.toFixed(2)} (Step $${buyStepSize.toFixed(2)})`;
+              engineState.lastTrailStatus = `BUY ${buyProfitCtrl.trailRegime} siaga (+$${profitUsdDist.toFixed(2)} / $${buyStepSize.toFixed(2)})`;
             }
-          } else {
-            engineState.lastTrailStatus = `BUY ${buyProfitCtrl.trailRegime} siaga (+$${profitUsdDist.toFixed(2)} / $${buyStepSize.toFixed(2)})`;
           }
         }
       }
-      // 8. KONDISI 2: POSISI SELL TERBUKA (Netting + Auto-SL/Close 3M Adaptif ADX M1 + Instant BE + Step Trailing Sejati — TERISOLASI dari posisi Tim ICT)
+      // 8. KONDISI 2: POSISI SELL TERBUKA (Netting + Pending Reverse Trailing ADX M15>=22 + Auto-SL/Close 3M Adaptif ADX M1 + Instant BE + Step Trailing Sejati — TERISOLASI dari posisi Tim ICT)
       else if (sellPos && !isRingSquadBrokerPosition(sellPos)) {
         engineState.pendingReanalyzeUntil = 0;
         nextCondition = 'KONDISI_2_SELL_TRAIL';
         nextActiveDesk = 3;
         nextStatusLabel = `KONDISI 2: SELL STEP TRAIL @ $${sellPos.openPrice.toFixed(2)}`;
+        if (engineState.lastMeja3ParamLogPosId !== sellPos.id) {
+          engineState.lastMeja3ParamLogPosId = sellPos.id;
+          logs.push({
+            division: '[3. SELL TRAIL]',
+            message: `[MEJA 3 SELL] Parameter diperketat: SL ${meja3Cfg.slScaleMult.toFixed(2)}x, BE buffer $${meja3Cfg.beLockBufferUsd.toFixed(2)}, hold ${meja3Cfg.minBeHoldSec}s.`,
+            type: 'info',
+          });
+        }
 
-        // Full OCO Netting: saat SELL aktif (baik dari SELL LIMIT maupun SELL STOP), hapus SEMUA pending order tersisa agar eksposur tetap tunggal
-        const remainingPendingsOnSell = [...pendingOrders];
+        const posLot = Math.max(0.01, Number(sellPos.volume) || effectiveLotSize || 0.01);
+        const adxM15Now = effectiveIndicators.adxM15 ?? 0;
+        const usePendingReverseTrailing =
+          engineState.reverseTrailingActive && adxM15Now >= REVERSE_TRIGGERS_ADX_GATE;
+
+        if (!usePendingReverseTrailing) {
+          engineState.reverseTrailToken = null;
+          await cancelReverseTrailingPendingOrders(
+            sellPos,
+            `ADX M15 (${adxM15Now.toFixed(1)}) < ${REVERSE_TRIGGERS_ADX_GATE} (Sideways): membatalkan BUY_STOP trailing & kembali ke SL statis/trailing biasa untuk SELL #${sellPos.id}.`
+          );
+        }
+
+        // Full OCO Netting: saat SELL aktif, pertahankan maksimal 1 BUY_STOP Reverse Trailing (bila ADX M15 >= 22), hapus semua pending order lain agar eksposur tetap tunggal
+        const keptSellReverseOrder = usePendingReverseTrailing
+          ? pendingOrders.find(
+              (po) =>
+                Boolean(engineState.reverseTrailingPendingOrders[po.id]) &&
+                po.orderType === 'BUY_STOP' &&
+                (!po.symbol || String(po.symbol).toUpperCase().includes('XAUUSD')) &&
+                Math.abs(Number(po.volume || 0.01) - posLot) < 0.0001
+            ) ||
+            pendingOrders.find(
+              (po) =>
+                po.orderType === 'BUY_STOP' &&
+                (!po.symbol || String(po.symbol).toUpperCase().includes('XAUUSD')) &&
+                Math.abs(Number(po.volume || 0.01) - posLot) < 0.0001
+            )
+          : undefined;
+        const keptSellReverseOrderId = keptSellReverseOrder?.id;
+        const remainingPendingsOnSell = pendingOrders.filter((po) => po.id !== keptSellReverseOrderId);
         if (remainingPendingsOnSell.length > 0) {
           const cancelResults = await Promise.all(
             remainingPendingsOnSell.map((po) => cancelBrokerPendingBackend(gatewayUrl, apiKey, secretKey, accountId, po.id))
@@ -18829,6 +22074,7 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
               cancelledSet.add(po.id);
               cancelledPendingIds.push(po.id);
               delete engineState.pendingOrderTimestamps[po.id];
+              delete engineState.reverseTrailingPendingOrders[po.id];
               removeOrderFromActivePendingConfig(engineState, po.id);
               logs.push({
                 division: '[3. SELL TRAIL]',
@@ -18839,20 +22085,75 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
           });
           if (cancelledSet.size > 0) {
             pendingOrders = pendingOrders.filter((po) => !cancelledSet.has(po.id));
-            if (pendingOrders.length === 0) {
+            if (pendingOrders.length === 0 || (keptSellReverseOrderId && pendingOrders.length === 1 && pendingOrders[0].id === keptSellReverseOrderId)) {
               engineState.lastOcoPlacedAt = 0;
               engineState.pendingOcoBias = undefined;
               engineState.activePendingConfig = null;
             }
           }
+        } else if (keptSellReverseOrderId) {
+          engineState.lastOcoPlacedAt = 0;
+          engineState.pendingOcoBias = undefined;
+          engineState.activePendingConfig = null;
         }
 
         const profitUsdDist = sellPos.openPrice - liveAsk;
-        const posLot = Math.max(0.01, Number(sellPos.volume) || effectiveLotSize || 0.01);
         const floatingPnlUsd = Number((profitUsdDist * posLot * 100).toFixed(2));
         const posOpenedAtMs = engineState.positionOpenedAt[sellPos.id] ?? now;
         const posAgeMs = Math.max(0, now - posOpenedAtMs);
         const sellCutLossTimeoutMs = meja3Cfg.cutLossDelaySec * 1000;
+
+        if (profitUsdDist >= 0) {
+          const prevPeakSell = engineState.peakProfitUsdByPosId[sellPos.id] ?? 0;
+          if (profitUsdDist > prevPeakSell) {
+            engineState.peakProfitUsdByPosId[sellPos.id] = Number(profitUsdDist.toFixed(2));
+          }
+        }
+
+        const sellProfitCtrl = computeDynamicProfitControls({
+          direction: 'SELL',
+          posLot,
+          sideCfg: meja3Cfg,
+          indicators: effectiveIndicators,
+          liveSpread,
+          minStopLevel,
+          partialAlreadyTaken: Boolean(engineState.partialTpTakenByPosId[sellPos.id]),
+          posAgeSec: Math.floor(posAgeMs / 1000),
+          profitUsdDist,
+        });
+        engineState.profitRuntime = {
+          ...engineState.profitRuntime,
+          trailRegime: sellProfitCtrl.trailRegime,
+          effectiveTrailStepUsd: sellProfitCtrl.effectiveTrailStepUsd,
+          smartBeThresholdUsd: sellProfitCtrl.smartBeThresholdUsd,
+          effectiveBeLockBufferUsd: sellProfitCtrl.effectiveBeLockBufferUsd,
+          partialTpStatus: sellProfitCtrl.partialTpStatus,
+          partialTpTargetDistUsd: sellProfitCtrl.partialTpTargetDistUsd,
+          beTrailGate: sellProfitCtrl.beTrailGate,
+          earlyWarningTightened: sellProfitCtrl.earlyWarningTightened,
+          earlyWarningReason: sellProfitCtrl.earlyWarningMessage || undefined,
+          reverseTrailingActive: engineState.reverseTrailingActive,
+          reverseTrailingAdxGate: REVERSE_TRIGGERS_ADX_GATE,
+          reverseTrailToken: engineState.reverseTrailToken,
+        };
+        if (sellProfitCtrl.earlyWarningTightened && sellProfitCtrl.earlyWarningMessage) {
+          const prevSensorLogSell = engineState.lastM1M5SensorLogByPosId[sellPos.id];
+          if (
+            !prevSensorLogSell ||
+            now - prevSensorLogSell.at >= 30_000 ||
+            Math.abs(prevSensorLogSell.stepUsd - sellProfitCtrl.effectiveTrailStepUsd) >= 0.05
+          ) {
+            engineState.lastM1M5SensorLogByPosId[sellPos.id] = {
+              at: now,
+              stepUsd: sellProfitCtrl.effectiveTrailStepUsd,
+            };
+            logs.push({
+              division: '[M1/M5 SENSOR]',
+              message: sellProfitCtrl.earlyWarningMessage,
+              type: 'info',
+            });
+          }
+        }
 
         if (profitUsdDist < 0) {
           const floatingLossUsd = Math.abs(floatingPnlUsd);
@@ -18871,6 +22172,11 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
               teamOpsCounters.sellCutLossMinusCount += 1;
               teamOpsCounters.updatedAt = new Date().toISOString();
               engineState.autoClosedTimestamps[sellPos.id] = now;
+              await cancelReverseTrailingPendingOrders(
+                sellPos,
+                `Emergency Auto-Close SELL #${sellPos.id}: membatalkan BUY_STOP reverse trailing.`
+              );
+              engineState.reverseTrailToken = null;
               nextCondition = 'IDLE';
               nextStatusLabel = `AUTO-CLOSE SELL >$${maxAdaptiveLossUsd.toFixed(2)} USD (SL ADAPTIF M1 $${adaptiveSlDist.toFixed(2)})`;
               engineState.lastBeStatus = `Auto-Close SELL loss -$${floatingLossUsd.toFixed(2)} USD (> SL Adaptif M1 $${maxAdaptiveLossUsd.toFixed(2)})`;
@@ -18885,6 +22191,7 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
                 subMessage: `SELL #${sellPos.id} ditutup adaptif ADX(M1) ${effectiveIndicators.adxM1.toFixed(1)} (-$${floatingLossUsd.toFixed(2)} USD).`,
                 tag: `[MEJA 3 // SL ADAPTIF M1 -$${adaptiveSlDist.toFixed(2)}]`,
               });
+              sellPos = undefined;
             } else {
               teamOpsCounters.brokerErrorCount += 1;
               lastError = closeRes.error || 'Gagal Auto-Close SELL SL Adaptif M1';
@@ -18894,7 +22201,7 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
                 type: 'error',
               });
             }
-          } else if (posAgeMs >= sellCutLossTimeoutMs && !alreadyProtectedAtBe) {
+          } else if (!usePendingReverseTrailing && posAgeMs >= sellCutLossTimeoutMs && !alreadyProtectedAtBe) {
             const safeMinusSl = Number(Math.max(targetMinusSl, liveAsk + minStopLevel).toFixed(2));
             const needs3mSl = sellPos.sl === 0 || Math.abs(sellPos.sl - safeMinusSl) >= 0.15;
             if (needs3mSl && safeMinusSl > liveAsk) {
@@ -18918,229 +22225,210 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
                 lastError = slRes.error || 'Gagal pasang Auto-SL SELL';
               }
             }
-          } else if (!alreadyProtectedAtBe) {
+          } else if (!usePendingReverseTrailing && !alreadyProtectedAtBe) {
             const rem3mSec = Math.max(1, Math.ceil((sellCutLossTimeoutMs - posAgeMs) / 1000));
             engineState.lastBeStatus = `SELL Minus (-$${floatingLossUsd.toFixed(2)} USD) · SL Adaptif M1 -$${adaptiveSlDist.toFixed(2)} dalam ${Math.floor(rem3mSec / 60)}:${String(rem3mSec % 60).padStart(2, '0')}`;
           }
-        } else {
-          // Track peak favorable excursion for AI Auditor Runner Capture Ratio
-          const prevPeakSell = engineState.peakProfitUsdByPosId[sellPos.id] ?? 0;
-          if (profitUsdDist > prevPeakSell) {
-            engineState.peakProfitUsdByPosId[sellPos.id] = Number(profitUsdDist.toFixed(2));
-          }
+        }
 
-          const sellProfitCtrl = computeDynamicProfitControls({
-            direction: 'SELL',
-            posLot,
-            sideCfg: meja3Cfg,
-            indicators: effectiveIndicators,
-            liveSpread,
-            minStopLevel,
-            partialAlreadyTaken: Boolean(engineState.partialTpTakenByPosId[sellPos.id]),
-            posAgeSec: Math.floor(posAgeMs / 1000),
-            profitUsdDist,
-          });
-          engineState.profitRuntime = {
-            ...engineState.profitRuntime,
-            trailRegime: sellProfitCtrl.trailRegime,
-            effectiveTrailStepUsd: sellProfitCtrl.effectiveTrailStepUsd,
-            smartBeThresholdUsd: sellProfitCtrl.smartBeThresholdUsd,
-            partialTpStatus: sellProfitCtrl.partialTpStatus,
-            partialTpTargetDistUsd: sellProfitCtrl.partialTpTargetDistUsd,
-            beTrailGate: sellProfitCtrl.beTrailGate,
-          };
-
-          // 1) SMART BE ADAPTIF M1 + GERBANG SABAR AI (Waktu + ADX + DI_Diff + Wewenang AI)
-          const entrySl = Number((sellPos.openPrice - meja3Cfg.beLockBufferUsd).toFixed(2));
-          const needsSmartBe = sellPos.sl === 0 || sellPos.sl > entrySl + 0.005;
-          if (needsSmartBe && profitUsdDist >= sellProfitCtrl.smartBeThresholdUsd) {
-            if (!sellProfitCtrl.beTrailGate.allowed) {
-              engineState.lastBeStatus = `SELL Sabar BE: ${sellProfitCtrl.beTrailGate.statusReason}`;
-            } else {
-              const beRes = await modifySlWithInstantBeRetryBackend(
-                gatewayUrl,
-                apiKey,
-                secretKey,
-                accountId,
-                sellPos.id,
-                entrySl,
-                'SELL',
-                sellPos.sl,
-                liveBid,
-                liveAsk,
-                minStopLevel
-              );
-              if (beRes.ok && typeof beRes.appliedSl === 'number') {
-                audioEvents.slMovedBe = true;
-                sellPos.sl = beRes.appliedSl;
-                engineState.lastBeStatus = beRes.usedPointFallback
-                  ? `SELL SMART BE (Min Point Broker) @ $${beRes.appliedSl.toFixed(2)}`
-                  : `SELL SMART BE @ $${entrySl.toFixed(2)} (+$${meja3Cfg.beLockBufferUsd.toFixed(2)} · ${sellProfitCtrl.beTrailGate.authorityMode})`;
-                logs.push({
-                  division: '[3. SELL TRAIL]',
-                  message: `SMART BE SELL aktif (${sellProfitCtrl.beTrailGate.statusReason} · Profit +$${profitUsdDist.toFixed(2)}): SL = $${beRes.appliedSl.toFixed(2)}`,
-                  type: 'success',
-                });
-              } else if (profitUsdDist >= minStopLevel) {
-                lastError = beRes.error || 'Gagal Smart BE SELL';
-                engineState.lastBeStatus = `Smart BE ditolak: ${lastError}`;
-              }
-            }
-          } else if (needsSmartBe) {
-            engineState.lastBeStatus = `Menunggu Smart BE SELL (+$${profitUsdDist.toFixed(2)} / $${sellProfitCtrl.smartBeThresholdUsd.toFixed(2)})`;
-          }
-
-          // 2) PARTIAL TP 50% (Otomatis saat target tercapai ATAU AI Indicator mendeteksi Pullback/Reversal/SSL Sweep!)
-          const sellShouldPartialTp =
-            !engineState.partialTpTakenByPosId[sellPos.id] &&
-            ((meja3Cfg.partialTpEnabled && profitUsdDist >= sellProfitCtrl.partialTpTargetDistUsd) ||
-              sellProfitCtrl.aiTriggeredPartialTp50);
-          if (sellShouldPartialTp) {
-            if (sellProfitCtrl.aiTriggeredPartialTp50) {
-              logs.push({
-                division: '[3. SELL TRAIL]',
-                message: `[PERINTAH AI INDICATOR TP] ${sellProfitCtrl.aiTpTriggerReason} — mengeksekusi Partial TP 50% + Tight Trail SELL #${sellPos.id} di +$${profitUsdDist.toFixed(2)}!`,
-                type: 'cyber',
-              });
-            }
-            if (posLot >= 0.02) {
-              const closeVol = Math.max(0.01, Math.floor(posLot * 0.5 * 100) / 100);
-              if (posLot - closeVol >= 0.01) {
-                const ptRes = await partialCloseBrokerPositionBackend(
+        if (sellPos) {
+          if (usePendingReverseTrailing) {
+            await manageReverseTrailingPendingOrder(sellPos, pendingOrders, sellProfitCtrl.effectiveTrailStepUsd);
+            engineState.lastBeStatus = `Pending Reverse Trailing Aktif (BUY_STOP · ADX M15 ${adxM15Now.toFixed(1)} >= ${REVERSE_TRIGGERS_ADX_GATE})`;
+            nextStatusLabel = `KONDISI 2: SELL REVERSE TRAIL @ $${sellPos.openPrice.toFixed(2)} (ADX M15 ${adxM15Now.toFixed(1)})`;
+          } else if (profitUsdDist >= 0) {
+            // 1) SMART BE ADAPTIF M1 (Buffer Dinamis min($1.20, max($0.60, 0.3x ATR M1))) + GERBANG SABAR AI (240s)
+            const sellBeBufferUsd = sellProfitCtrl.effectiveBeLockBufferUsd;
+            const entrySl = Number((sellPos.openPrice - sellBeBufferUsd).toFixed(2));
+            const needsSmartBe = sellPos.sl === 0 || sellPos.sl > entrySl + 0.005;
+            if (needsSmartBe && profitUsdDist >= sellProfitCtrl.smartBeThresholdUsd) {
+              if (!sellProfitCtrl.beTrailGate.allowed) {
+                engineState.lastBeStatus = `SELL Sabar BE: ${sellProfitCtrl.beTrailGate.statusReason}`;
+              } else {
+                const beRes = await modifySlWithInstantBeRetryBackend(
                   gatewayUrl,
                   apiKey,
                   secretKey,
                   accountId,
                   sellPos.id,
-                  closeVol
+                  entrySl,
+                  'SELL',
+                  sellPos.sl,
+                  liveBid,
+                  liveAsk,
+                  minStopLevel
                 );
-                if (ptRes.ok) {
-                  engineState.partialTpTakenByPosId[sellPos.id] = true;
-                  engineState.profitRuntime.partialTpStatus = 'EXECUTED_50PCT';
-                  teamOpsCounters.sellPartialTpCount += 1;
-                  teamOpsCounters.updatedAt = new Date().toISOString();
+                if (beRes.ok && typeof beRes.appliedSl === 'number') {
                   audioEvents.slMovedBe = true;
-                  const realizedPartialUsd = Number((profitUsdDist * closeVol * 100).toFixed(2));
+                  sellPos.sl = beRes.appliedSl;
+                  engineState.lastBeStatus = beRes.usedPointFallback
+                    ? `SELL SMART BE (Min Point Broker) @ $${beRes.appliedSl.toFixed(2)}`
+                    : `SELL SMART BE @ $${entrySl.toFixed(2)} (+$${sellBeBufferUsd.toFixed(2)} · ${sellProfitCtrl.beTrailGate.authorityMode})`;
                   logs.push({
                     division: '[3. SELL TRAIL]',
-                    message: `[PARTIAL TP 50%] Menutup ${closeVol.toFixed(2)} dari ${posLot.toFixed(2)} lot SELL #${sellPos.id} di +$${profitUsdDist.toFixed(2)} (Est +$${realizedPartialUsd.toFixed(2)} USD). Sisa ${(posLot - closeVol).toFixed(2)} lot lanjut Dynamic ADX Runner!`,
+                    message: `SMART BE SELL aktif (${sellProfitCtrl.beTrailGate.statusReason} · Profit +$${profitUsdDist.toFixed(2)}): SL = $${beRes.appliedSl.toFixed(2)}`,
                     type: 'success',
                   });
-                  toasts.push({
-                    type: 'TP',
-                    message: `PARTIAL TP 50% SELL (+$${realizedPartialUsd.toFixed(2)} USD)`,
-                    subMessage: `${closeVol.toFixed(2)} lot dikunci di +$${profitUsdDist.toFixed(2)}; runner ${(posLot - closeVol).toFixed(2)} lot aktif.`,
-                    tag: '[MEJA 3 // PARTIAL TP]',
-                  });
-                  // Jaminan Runner Bebas Risiko: segera amankan SL sisa 50% minimal di BE pasca Partial TP 50%
-                  if (sellPos.sl === 0 || sellPos.sl > entrySl + 0.005) {
-                    const postPartialBeRes = await modifySlWithInstantBeRetryBackend(
-                      gatewayUrl,
-                      apiKey,
-                      secretKey,
-                      accountId,
-                      sellPos.id,
-                      entrySl,
-                      'SELL',
-                      sellPos.sl,
-                      liveBid,
-                      liveAsk,
-                      minStopLevel
-                    );
-                    if (postPartialBeRes.ok && typeof postPartialBeRes.appliedSl === 'number') {
-                      sellPos.sl = postPartialBeRes.appliedSl;
-                      engineState.lastBeStatus = `SELL RISK-FREE RUNNER BE @ $${postPartialBeRes.appliedSl.toFixed(2)} (Pasca Partial TP 50%)`;
-                      logs.push({
-                        division: '[3. SELL TRAIL]',
-                        message: `[RUNNER BEBAS RISIKO] Pasca Partial TP 50% SELL #${sellPos.id} -> SL sisa ${(posLot - closeVol).toFixed(2)} lot otomatis dikunci ke BE $${postPartialBeRes.appliedSl.toFixed(2)}.`,
-                        type: 'success',
-                      });
-                    }
-                  }
-                } else {
-                  teamOpsCounters.brokerErrorCount += 1;
-                  logs.push({
-                    division: '[3. SELL TRAIL]',
-                    message: `Partial TP 50% SELL #${sellPos.id} ditolak broker (${ptRes.error || 'unknown'}), beralih ke Dynamic ADX Trail penuh.`,
-                    type: 'warning',
-                  });
+                } else if (profitUsdDist >= minStopLevel) {
+                  lastError = beRes.error || 'Gagal Smart BE SELL';
+                  engineState.lastBeStatus = `Smart BE ditolak: ${lastError}`;
                 }
               }
-            } else {
-              engineState.partialTpTakenByPosId[sellPos.id] = true;
-              engineState.profitRuntime.partialTpStatus = 'SINGLE_TICKET_001';
-              const earlyLockSl = Number(
-                Math.max(
-                  liveAsk + minStopLevel,
-                  sellPos.openPrice - Math.max(0.45, sellProfitCtrl.partialTpTargetDistUsd * 0.35)
-                ).toFixed(2)
-              );
-              if (earlyLockSl < sellPos.openPrice && (sellPos.sl === 0 || earlyLockSl < sellPos.sl - 0.05)) {
-                const lkRes = await modifyBrokerSlBackend(gatewayUrl, apiKey, secretKey, accountId, sellPos.id, earlyLockSl);
-                if (lkRes.ok) {
-                  sellPos.sl = earlyLockSl;
-                  audioEvents.slMovedBe = true;
-                  logs.push({
-                    division: '[3. SELL TRAIL]',
-                    message: `[SINGLE-TICKET 0.01 LOCK] Target Partial TP (+$${sellProfitCtrl.partialTpTargetDistUsd.toFixed(2)}) tercapai -> Kunci SL awal di $${earlyLockSl.toFixed(2)} & biarkan Dynamic ADX Runner berjalan.`,
-                    type: 'success',
-                  });
-                }
-              }
+            } else if (needsSmartBe) {
+              engineState.lastBeStatus = `Menunggu Smart BE SELL (+$${profitUsdDist.toFixed(2)} / $${sellProfitCtrl.smartBeThresholdUsd.toFixed(2)})`;
             }
-          }
 
-          // 3) DYNAMIC ADX MOMENTUM TRAILING RUNNER Meja 3 + GERBANG SABAR AI (Jangan terburu-buru geser SL+)
-          const sellStepSize = sellProfitCtrl.effectiveTrailStepUsd;
-          if (!sellProfitCtrl.beTrailGate.allowed) {
-            engineState.lastTrailStatus = `SELL Sabar Trail (${sellProfitCtrl.beTrailGate.authorityMode}): ${sellProfitCtrl.beTrailGate.statusReason}`;
-          } else if (profitUsdDist >= sellStepSize) {
-            let desiredSl: number;
-            if (sellProfitCtrl.trailRegime === 'EXHAUSTION_TIGHT') {
-              desiredSl = Number((liveAsk + Math.max(minStopLevel + 0.15, sellStepSize)).toFixed(2));
-            } else {
-              const steps = Math.floor(profitUsdDist / sellStepSize);
-              const sellLockFactor = clampServerNumber(meja3Cfg.trailLockFactor, 0.4, 0.25, 0.65, 2);
-              const lockedOffset =
-                steps === 1
-                  ? Math.max(0.45, Number((sellStepSize * sellLockFactor).toFixed(2)))
-                  : Number(
-                      (
-                        (steps - 1) * sellStepSize +
-                        sellStepSize * Math.max(0.2, Number((sellLockFactor * 0.75).toFixed(2)))
-                      ).toFixed(2)
-                    );
-              desiredSl = Number((sellPos.openPrice - lockedOffset).toFixed(2));
-            }
-            const safeTrailTarget = Number(Math.max(desiredSl, liveAsk + minStopLevel).toFixed(2));
-            if (
-              safeTrailTarget < sellPos.openPrice &&
-              (sellPos.sl === 0 || safeTrailTarget < sellPos.sl - 0.05)
-            ) {
-              const trRes = await modifyBrokerSlBackend(gatewayUrl, apiKey, secretKey, accountId, sellPos.id, safeTrailTarget);
-              if (trRes.ok) {
-                audioEvents.slMovedBe = true;
-                sellPos.sl = safeTrailTarget;
-                engineState.lastTrailStatus = `SELL ${sellProfitCtrl.trailRegime} (Step $${sellStepSize.toFixed(2)}) -> SL $${safeTrailTarget.toFixed(2)} (+$${(sellPos.openPrice - safeTrailTarget).toFixed(2)})`;
+            // 2) PARTIAL TP 50% (Otomatis saat target tercapai ATAU AI Indicator mendeteksi Pullback/Reversal/SSL Sweep!)
+            const sellShouldPartialTp =
+              !engineState.partialTpTakenByPosId[sellPos.id] &&
+              ((meja3Cfg.partialTpEnabled && profitUsdDist >= sellProfitCtrl.partialTpTargetDistUsd) ||
+                sellProfitCtrl.aiTriggeredPartialTp50);
+            if (sellShouldPartialTp) {
+              if (sellProfitCtrl.aiTriggeredPartialTp50) {
                 logs.push({
                   division: '[3. SELL TRAIL]',
-                  message: `Dynamic ADX Trail SELL [${sellProfitCtrl.trailRegime}] (Profit +$${profitUsdDist.toFixed(2)} · Step $${sellStepSize.toFixed(2)}): SL dikunci di $${safeTrailTarget.toFixed(2)} (+$${(sellPos.openPrice - safeTrailTarget).toFixed(2)} profit terkunci)`,
-                  type: 'success',
+                  message: `[PERINTAH AI INDICATOR TP] ${sellProfitCtrl.aiTpTriggerReason} — mengeksekusi Partial TP 50% + Tight Trail SELL #${sellPos.id} di +$${profitUsdDist.toFixed(2)}!`,
+                  type: 'cyber',
                 });
+              }
+              if (posLot >= 0.02) {
+                const closeVol = Math.max(0.01, Math.floor(posLot * 0.5 * 100) / 100);
+                if (posLot - closeVol >= 0.01) {
+                  const ptRes = await partialCloseBrokerPositionBackend(
+                    gatewayUrl,
+                    apiKey,
+                    secretKey,
+                    accountId,
+                    sellPos.id,
+                    closeVol
+                  );
+                  if (ptRes.ok) {
+                    engineState.partialTpTakenByPosId[sellPos.id] = true;
+                    engineState.profitRuntime.partialTpStatus = 'EXECUTED_50PCT';
+                    teamOpsCounters.sellPartialTpCount += 1;
+                    teamOpsCounters.updatedAt = new Date().toISOString();
+                    audioEvents.slMovedBe = true;
+                    const realizedPartialUsd = Number((profitUsdDist * closeVol * 100).toFixed(2));
+                    logs.push({
+                      division: '[3. SELL TRAIL]',
+                      message: `[PARTIAL TP 50%] Menutup ${closeVol.toFixed(2)} dari ${posLot.toFixed(2)} lot SELL #${sellPos.id} di +$${profitUsdDist.toFixed(2)} (Est +$${realizedPartialUsd.toFixed(2)} USD). Sisa ${(posLot - closeVol).toFixed(2)} lot lanjut Dynamic ADX Runner!`,
+                      type: 'success',
+                    });
+                    toasts.push({
+                      type: 'TP',
+                      message: `PARTIAL TP 50% SELL (+$${realizedPartialUsd.toFixed(2)} USD)`,
+                      subMessage: `${closeVol.toFixed(2)} lot dikunci di +$${profitUsdDist.toFixed(2)}; runner ${(posLot - closeVol).toFixed(2)} lot aktif.`,
+                      tag: '[MEJA 3 // PARTIAL TP]',
+                    });
+                    if (sellPos.sl === 0 || sellPos.sl > entrySl + 0.005) {
+                      const postPartialBeRes = await modifySlWithInstantBeRetryBackend(
+                        gatewayUrl,
+                        apiKey,
+                        secretKey,
+                        accountId,
+                        sellPos.id,
+                        entrySl,
+                        'SELL',
+                        sellPos.sl,
+                        liveBid,
+                        liveAsk,
+                        minStopLevel
+                      );
+                      if (postPartialBeRes.ok && typeof postPartialBeRes.appliedSl === 'number') {
+                        sellPos.sl = postPartialBeRes.appliedSl;
+                        engineState.lastBeStatus = `SELL RISK-FREE RUNNER BE @ $${postPartialBeRes.appliedSl.toFixed(2)} (Pasca Partial TP 50%)`;
+                        logs.push({
+                          division: '[3. SELL TRAIL]',
+                          message: `[RUNNER BEBAS RISIKO] Pasca Partial TP 50% SELL #${sellPos.id} -> SL sisa ${(posLot - closeVol).toFixed(2)} lot otomatis dikunci ke BE $${postPartialBeRes.appliedSl.toFixed(2)}.`,
+                          type: 'success',
+                        });
+                      }
+                    }
+                  } else {
+                    teamOpsCounters.brokerErrorCount += 1;
+                    logs.push({
+                      division: '[3. SELL TRAIL]',
+                      message: `Partial TP 50% SELL #${sellPos.id} ditolak broker (${ptRes.error || 'unknown'}), beralih ke Dynamic ADX Trail penuh.`,
+                      type: 'warning',
+                    });
+                  }
+                }
               } else {
-                teamOpsCounters.brokerErrorCount += 1;
-                lastError = trRes.error || 'Gagal Dynamic ADX Trail SL SELL';
+                engineState.partialTpTakenByPosId[sellPos.id] = true;
+                engineState.profitRuntime.partialTpStatus = 'SINGLE_TICKET_001';
+                const earlyLockSl = Number(
+                  Math.max(
+                    liveAsk + minStopLevel,
+                    sellPos.openPrice - Math.max(0.45, sellProfitCtrl.partialTpTargetDistUsd * 0.35)
+                  ).toFixed(2)
+                );
+                if (earlyLockSl < sellPos.openPrice && (sellPos.sl === 0 || earlyLockSl < sellPos.sl - 0.05)) {
+                  const lkRes = await modifyBrokerSlBackend(gatewayUrl, apiKey, secretKey, accountId, sellPos.id, earlyLockSl);
+                  if (lkRes.ok) {
+                    sellPos.sl = earlyLockSl;
+                    audioEvents.slMovedBe = true;
+                    logs.push({
+                      division: '[3. SELL TRAIL]',
+                      message: `[SINGLE-TICKET 0.01 LOCK] Target Partial TP (+$${sellProfitCtrl.partialTpTargetDistUsd.toFixed(2)}) tercapai -> Kunci SL awal di $${earlyLockSl.toFixed(2)} & biarkan Dynamic ADX Runner berjalan.`,
+                      type: 'success',
+                    });
+                  }
+                }
+              }
+            }
+
+            // 3) DYNAMIC ADX MOMENTUM TRAILING RUNNER Meja 3 + GERBANG SABAR AI
+            const sellStepSize = sellProfitCtrl.effectiveTrailStepUsd;
+            if (!sellProfitCtrl.beTrailGate.allowed) {
+              engineState.lastTrailStatus = `SELL Sabar Trail (${sellProfitCtrl.beTrailGate.authorityMode}): ${sellProfitCtrl.beTrailGate.statusReason}`;
+            } else if (profitUsdDist >= sellStepSize) {
+              let desiredSl: number;
+              if (sellProfitCtrl.trailRegime === 'EXHAUSTION_TIGHT') {
+                desiredSl = Number((liveAsk + Math.max(minStopLevel + 0.15, sellStepSize)).toFixed(2));
+              } else {
+                const steps = Math.floor(profitUsdDist / sellStepSize);
+                const sellLockFactor = clampServerNumber(meja3Cfg.trailLockFactor, 0.4, 0.25, 0.65, 2);
+                const lockedOffset =
+                  steps === 1
+                    ? Math.max(0.45, Number((sellStepSize * sellLockFactor).toFixed(2)))
+                    : Number(
+                        (
+                          (steps - 1) * sellStepSize +
+                          sellStepSize * Math.max(0.2, Number((sellLockFactor * 0.75).toFixed(2)))
+                        ).toFixed(2)
+                      );
+                desiredSl = Number((sellPos.openPrice - lockedOffset).toFixed(2));
+              }
+              const safeTrailTarget = Number(Math.max(desiredSl, liveAsk + minStopLevel).toFixed(2));
+              if (
+                safeTrailTarget < sellPos.openPrice &&
+                (sellPos.sl === 0 || safeTrailTarget < sellPos.sl - 0.05)
+              ) {
+                const trRes = await modifyBrokerSlBackend(gatewayUrl, apiKey, secretKey, accountId, sellPos.id, safeTrailTarget);
+                if (trRes.ok) {
+                  audioEvents.slMovedBe = true;
+                  sellPos.sl = safeTrailTarget;
+                  engineState.lastTrailStatus = `SELL ${sellProfitCtrl.trailRegime} (Step $${sellStepSize.toFixed(2)}) -> SL $${safeTrailTarget.toFixed(2)} (+$${(sellPos.openPrice - safeTrailTarget).toFixed(2)})`;
+                  logs.push({
+                    division: '[3. SELL TRAIL]',
+                    message: `Dynamic ADX Trail SELL [${sellProfitCtrl.trailRegime}] (Profit +$${profitUsdDist.toFixed(2)} · Step $${sellStepSize.toFixed(2)}): SL dikunci di $${safeTrailTarget.toFixed(2)} (+$${(sellPos.openPrice - safeTrailTarget).toFixed(2)} profit terkunci)`,
+                    type: 'success',
+                  });
+                } else {
+                  teamOpsCounters.brokerErrorCount += 1;
+                  lastError = trRes.error || 'Gagal Dynamic ADX Trail SL SELL';
+                }
+              } else {
+                engineState.lastTrailStatus = `SELL ${sellProfitCtrl.trailRegime} terkunci di $${sellPos.sl.toFixed(2)} (Step $${sellStepSize.toFixed(2)})`;
               }
             } else {
-              engineState.lastTrailStatus = `SELL ${sellProfitCtrl.trailRegime} terkunci di $${sellPos.sl.toFixed(2)} (Step $${sellStepSize.toFixed(2)})`;
+              engineState.lastTrailStatus = `SELL ${sellProfitCtrl.trailRegime} siaga (+$${profitUsdDist.toFixed(2)} / $${sellStepSize.toFixed(2)})`;
             }
-          } else {
-            engineState.lastTrailStatus = `SELL ${sellProfitCtrl.trailRegime} siaga (+$${profitUsdDist.toFixed(2)} / $${sellStepSize.toFixed(2)})`;
           }
         }
       }
       // 9. MEJA 6 CHECK & UNIFIED STATE VALIDATOR: CROSS-REFERENSI ATURAN AI AUDITOR TERBARU VS PENDING OCO/FLIP AKTIF + AUTO UPDATE HARGA/JARAK/MODE
-      else {
+      if (!buyPos && !sellPos) {
         let cancelledDueToInvalidation = false;
         let currentIndicators = effectiveIndicators;
         let scoutReplacedPendingCount = 0;
@@ -19148,7 +22436,22 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
         // PROACTIVE MEJA 4 SCOUT -> AI AUDITOR -> MEJA 1 OCO PENDING REPLACEMENT (FLAT ONLY)
         // Jika Meja 4 mengonfirmasi Reversal/Pullback berlawanan dengan pending OCO lama (mis. 6-TF Bearish tapi FLIP Bullish),
         // AI Auditor langsung batalkan pending lama tanpa jeda 60 detik agar Meja 1 segera memasang OCO searah FLIP.
-        if (initialScoutEval.approvedToCommandOco && pendingOrders.length > 0 && !initialScoutEval.pendingMatchesTarget) {
+        const scoutTargetDir: 'BUY' | 'SELL' | null =
+          initialScoutEval.snapshot.targetBias === 'BULLISH'
+            ? 'BUY'
+            : initialScoutEval.snapshot.targetBias === 'BEARISH'
+              ? 'SELL'
+              : null;
+        const scoutBlockedByCrossNetting = Boolean(
+          scoutTargetDir &&
+            hasOpposingPositionAcrossTeams(allBrokerPositions, scoutTargetDir, false, pendingOrders).blocked
+        );
+        if (
+          initialScoutEval.approvedToCommandOco &&
+          !scoutBlockedByCrossNetting &&
+          pendingOrders.length > 0 &&
+          !initialScoutEval.pendingMatchesTarget
+        ) {
           const oldOrdersToReplace = [...pendingOrders];
           const replaceResults = await Promise.all(
             oldOrdersToReplace.map((po) =>
@@ -19191,6 +22494,7 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
           liveBid,
           liveAsk,
           minStopLevel,
+          observedSpreadUsd: observedQuoteSpread,
           now,
         });
 
@@ -19219,6 +22523,7 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
             liveBid,
             liveAsk,
             minStopLevel,
+            observedSpreadUsd: observedQuoteSpread,
             now,
           });
           logs.push(...reconcileRes.logs);
@@ -19250,12 +22555,14 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
                 createdAt: new Date(engineState.pendingOrderTimestamps[upd.newOrderId] || now).toISOString(),
               });
             }
-            toasts.push({
-              type: 'INFO',
-              message: `OCO AUTO-UPDATE HARGA/JARAK (${reconcileRes.updatedOrders.length} ORDER)`,
-              subMessage: `Aturan AI Auditor ${activeWitaSession} (${reconcileRes.validation.targetOrderMode} · ATR ${activeSessionCfg.atrMult.toFixed(1)}x) diterapkan langsung tanpa restart loop.`,
-              tag: '[STATE VALIDATOR // MEJA 1]',
-            });
+            if (reconcileRes.validation.isMajorRuleUpdate) {
+              toasts.push({
+                type: 'INFO',
+                message: `OCO AUTO-UPDATE HARGA/JARAK (${reconcileRes.updatedOrders.length} ORDER)`,
+                subMessage: `Aturan AI Auditor ${activeWitaSession} (${reconcileRes.validation.targetOrderMode} · ATR ${activeSessionCfg.atrMult.toFixed(1)}x) diterapkan langsung tanpa restart loop.`,
+                tag: '[STATE VALIDATOR // MEJA 1]',
+              });
+            }
           }
           if (reconcileRes.validation.recommendedAction === 'SWITCH_ORDER_TYPE' && pendingOrders.length === 0) {
             toasts.push({
@@ -19292,7 +22599,11 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
             if (ageMs > maxPendingAgeMs) maxPendingAgeMs = ageMs;
           }
 
-          // Lindungi pending OCO hasil Override Meja 4 FLIP maupun AI Indicator News dari Pre-Fill Cancel berbasis bias 6-TF Top-Down lama
+          // Lindungi pending OCO hasil Reverse Trailing, Override Meja 4 FLIP, maupun AI Indicator News dari Pre-Fill Cancel berbasis bias 6-TF Top-Down lama
+          const isReverseTrailOverrideProtected =
+            engineState.activePendingConfig?.origin === 'REVERSE_TRAIL_OVERRIDE' &&
+            (engineState.activePendingConfig.overrideBias === 'BULLISH' ||
+              engineState.activePendingConfig.overrideBias === 'BEARISH');
           const isOverridePendingProtected =
             engineState.activePendingConfig?.origin === 'PROACTIVE_SCOUT_OVERRIDE' &&
             (engineState.activePendingConfig.overrideBias === 'BULLISH' ||
@@ -19305,19 +22616,23 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
           const activeNewsSteeringPreFill = resolveActiveNewsOcoSteering(now);
 
           // Cek apakah keselarasan Top-Down 6-TF melemah atau Effective Bias (Live 6-TF + Mandat AI / News AI) berbalik arah sebelum Pending Order tereksekusi
-          const diCrossoverOpposite = isOverridePendingProtected
-            ? (activeIndicators.downTopFlip.downTopBias !== 'CHOPPY' &&
-                activeIndicators.downTopFlip.downTopBias !== overrideDirBias) ||
-              (activeIndicators.downTopFlip.alignedLowerTfCount === 0 &&
-                activeIndicators.downTopFlip.downTopScore < 20)
-            : isNewsOverridePendingProtected
-              ? !activeNewsSteeringPreFill.isSteeringDirection ||
-                activeNewsSteeringPreFill.steeredBias !== overrideDirBias
-              : (engineState.pendingOcoBias === 'BULLISH' && activeIndicators.effectiveBias !== 'BULLISH') ||
-                (engineState.pendingOcoBias === 'BEARISH' && activeIndicators.effectiveBias !== 'BEARISH');
+          const diCrossoverOpposite = isReverseTrailOverrideProtected
+            ? false
+            : isOverridePendingProtected
+              ? (activeIndicators.downTopFlip.downTopBias !== 'CHOPPY' &&
+                  activeIndicators.downTopFlip.downTopBias !== overrideDirBias) ||
+                (activeIndicators.downTopFlip.alignedLowerTfCount === 0 &&
+                  activeIndicators.downTopFlip.downTopScore < 20)
+              : isNewsOverridePendingProtected
+                ? !activeNewsSteeringPreFill.isSteeringDirection ||
+                  activeNewsSteeringPreFill.steeredBias !== overrideDirBias
+                : (engineState.pendingOcoBias === 'BULLISH' && activeIndicators.effectiveBias !== 'BULLISH') ||
+                  (engineState.pendingOcoBias === 'BEARISH' && activeIndicators.effectiveBias !== 'BEARISH');
 
           let invalidationReason = '';
-          if (isOverridePendingProtected) {
+          if (isReverseTrailOverrideProtected) {
+            invalidationReason = '';
+          } else if (isOverridePendingProtected) {
             if (diCrossoverOpposite) {
               invalidationReason =
                 activeIndicators.downTopFlip.alignedLowerTfCount === 0
@@ -19342,10 +22657,11 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
           }
 
           const shouldExpire5m = maxPendingAgeMs >= meja6ExpiryMs;
-          // Order Override (Meja 4 FLIP / News AI) TIDAK PERNAH dibatalkan oleh Pre-Fill Cancel;
+          // Order Override (Reverse Trailing / Meja 4 FLIP / News AI) TIDAK PERNAH dibatalkan oleh Pre-Fill Cancel;
           // hanya diperbarui harga/jaraknya hingga tereksekusi atau kadaluarsa normal Meja 6 (shouldExpire5m).
           const shouldCancelPreFill =
             !shouldExpire5m &&
+            !isReverseTrailOverrideProtected &&
             !isOverridePendingProtected &&
             !isNewsOverridePendingProtected &&
             Boolean(invalidationReason) &&
@@ -19437,8 +22753,10 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
         }
 
         // 10. KONDISI 0: BELUM ADA POSISI & BELUM ADA PENDING -> DIRECTIONAL DUAL-ENTRY OCO (BULLISH: BUY_LIMIT+BUY_STOP | BEARISH: SELL_LIMIT+SELL_STOP)
-        // Termasuk OTORITAS OVERRIDE 6-TF dari Meja 4 (FLIP Down-Top) via AI Auditor (Meja 7) -> Meja 1 OCO!
+        // Termasuk OTORITAS OVERRIDE 6-TF sementara dari Scout/News AI -> Meja 1 OCO!
         if (pendingOrders.length === 0 && !cancelledDueToInvalidation) {
+          engineState.reverseTrailToken = null;
+          engineState.profitRuntime.reverseTrailToken = null;
           const finalScoutEval = evaluateLiveProactiveScout(activeIndicators, pendingOrders);
           const useProactiveScoutOverride =
             finalScoutEval.approvedToCommandOco &&
@@ -19481,12 +22799,58 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
                 activeIndicators.pullbackReversal.reversalDirection !== 'NONE' &&
                 activeIndicators.pullbackReversal.reversalDirection !== activeIndicators.effectiveBias));
 
-          // Hak VETO hanya di AI Indikator (Meja 5 hanya menganalisis & melapor; tidak ada blokir ganda)
+          // Hak VETO tunggal di Meja 7 (Meja 5 murni analis risiko; Fail-Closed VETO otomatis saat AI Brain offline)
           const aiVolatilityEmergencyVeto = Boolean(
             activeIndicators.atrVolatilitySynergy?.blocksNewEntry
           );
+          const ocoCandidateDirForNetting: 'BUY' | 'SELL' | null =
+            executionBias === 'BULLISH' ? 'BUY' : executionBias === 'BEARISH' ? 'SELL' : null;
+          const ocoLiveCrossTeamNetting: CrossTeamNettingResult = ocoCandidateDirForNetting
+            ? hasOpposingPositionAcrossTeams(
+                allBrokerPositions,
+                ocoCandidateDirForNetting,
+                false,
+                pendingOrders
+              )
+            : { blocked: false, opposingTeam: '', opposingSource: 'NONE', reason: '' };
+          if (!ocoLiveCrossTeamNetting.blocked) {
+            engineState.lastCrossTeamNettingLogSig = '';
+          }
+          const activeHtfCtx = activeIndicators.htfContextGuard ?? null;
+          const isApprovedFlipOverrideForOco = Boolean(
+            useProactiveScoutOverride &&
+              finalScoutEval.snapshot.overrideGateQualified &&
+              !finalScoutEval.snapshot.vetoAssessment?.isVetoed
+          );
+          const htfMonthlyBlocksOco = Boolean(
+            !isApprovedFlipOverrideForOco &&
+              activeHtfCtx &&
+              ((executionBias === 'BULLISH' && !activeHtfCtx.allowsLongs) ||
+                (executionBias === 'BEARISH' && !activeHtfCtx.allowsShorts))
+          );
+          const ocoBaseMinForHtf =
+            activeIndicators.sessionBiasFilter?.effectiveMinScore ??
+            activeIndicators.topDown?.minScoreRequired ??
+            65;
+          const htfScoreBonusBlocksOco = Boolean(
+            !useProactiveScoutOverride &&
+              activeHtfCtx &&
+              activeHtfCtx.minScoreBonus > 0 &&
+              executionBias !== 'HOLD' &&
+              (activeIndicators.topDown?.totalScore ?? 0) <
+                ocoBaseMinForHtf + activeHtfCtx.minScoreBonus
+          );
 
-          if (aiVolatilityEmergencyVeto) {
+          if (tickMeja7FailClosed.failClosedActive) {
+            nextCondition = 'PAUSED_ADX';
+            nextActiveDesk = 7;
+            nextStatusLabel = 'AI BRAIN OFFLINE · SAFE MODE (NO NEW ENTRY)';
+            logs.push({
+              division: '[7. AI AUDITOR]',
+              message: `[FAIL-CLOSED VETO MEJA 7] ${tickMeja7FailClosed.reason}`,
+              type: 'error',
+            });
+          } else if (aiVolatilityEmergencyVeto) {
             const liveM5Guard = activeIndicators.atrVolatilitySynergy?.meja5AtrGuard;
             const liveAtrM15 = liveM5Guard?.liveAtrM15 ?? cachedPrecisionBarsSnapshot.atrM15;
             const emergencyCeil = liveM5Guard?.adaptiveCeilingUsd ?? 16.0;
@@ -19495,7 +22859,38 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
             nextStatusLabel = `VETO AI INDIKATOR (DARURAT ATR): $${liveAtrM15.toFixed(2)} / $${emergencyCeil.toFixed(2)}`;
             logs.push({
               division: '[7. AI INDICATOR]',
-              message: `[VETO AI INDIKATOR] Menahan OCO ${executionBias} berdasarkan laporan Meja 5 — ${activeIndicators.atrVolatilitySynergy?.blockReason || `ATR(M15) $${liveAtrM15.toFixed(2)} melewati batas darurat $${emergencyCeil.toFixed(2)}`}`,
+              message: `[VETO AI INDIKATOR] Menahan OCO ${executionBias} berdasarkan analisa risiko Meja 5 — ${activeIndicators.atrVolatilitySynergy?.blockReason || `ATR(M15) $${liveAtrM15.toFixed(2)} melewati batas darurat $${emergencyCeil.toFixed(2)}`}`,
+              type: 'warning',
+            });
+          } else if (ocoLiveCrossTeamNetting.blocked) {
+            nextCondition = 'PAUSED_ADX';
+            nextActiveDesk = 7;
+            nextStatusLabel = `CROSS-TIM NETTING HELD (${ocoCandidateDirForNetting} vs ${ocoLiveCrossTeamNetting.opposingTeam})`;
+            const ocoCtnSig = `OCO|${ocoCandidateDirForNetting}|${ocoLiveCrossTeamNetting.opposingTeam}|${ocoLiveCrossTeamNetting.opposingSource}`;
+            if (engineState.lastCrossTeamNettingLogSig !== ocoCtnSig) {
+              engineState.lastCrossTeamNettingLogSig = ocoCtnSig;
+              logs.push({
+                division: '[7. AI AUDITOR]',
+                message: `[CROSS-TIM NETTING · ANTI-HEDGE] ${ocoLiveCrossTeamNetting.reason}${useProactiveScoutOverride ? ' (Override tetap ditahan sesuai aturan Anti-Hedge mutlak)' : ''}.`,
+                type: 'warning',
+              });
+            }
+          } else if (htfMonthlyBlocksOco && activeHtfCtx) {
+            nextCondition = 'PAUSED_ADX';
+            nextActiveDesk = 7;
+            nextStatusLabel = `HTF CONTEXT BLOCK (${activeHtfCtx.monthlyBias} ADX ${activeHtfCtx.monthlyAdx.toFixed(1)})`;
+            logs.push({
+              division: '[7. AI AUDITOR]',
+              message: `[HTF CONTEXT BLOCK] Menahan OCO ${executionBias} melawan tren Monthly kuat (${activeHtfCtx.monthlyBias} ADX ${activeHtfCtx.monthlyAdx.toFixed(1)} > 45 · ${activeHtfCtx.contextLabel}).`,
+              type: 'warning',
+            });
+          } else if (htfScoreBonusBlocksOco && activeHtfCtx) {
+            nextCondition = 'PAUSED_ADX';
+            nextActiveDesk = 7;
+            nextStatusLabel = `HTF CONTEXT FILTER (+${activeHtfCtx.minScoreBonus} PTS): ${activeIndicators.topDown?.totalScore ?? 0}/${ocoBaseMinForHtf + activeHtfCtx.minScoreBonus}`;
+            logs.push({
+              division: '[7. AI AUDITOR]',
+              message: `[HTF CONTEXT FILTER] Menahan OCO ${executionBias} — Skor 6-TF ${activeIndicators.topDown?.totalScore ?? 0}/${ocoBaseMinForHtf + activeHtfCtx.minScoreBonus} (${activeHtfCtx.contextLabel}).`,
               type: 'warning',
             });
           } else if (!useProactiveScoutOverride && engineState.pendingReanalyzeUntil > 0 && remReanalyzeMs > REANALYZE_TICK_JITTER_MS) {
@@ -19602,19 +22997,19 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
             }
             const newsLimitMult = newsSteering.isSteeringDistance ? newsSteering.limitDistanceMult : 1;
             const newsStopMult = newsSteering.isSteeringDistance ? newsSteering.stopDistanceMult : 1;
-            const limitDist = Math.min(
+            let limitDist = Math.min(
               18,
               Math.max(
-                minStopLevel,
+                minSafePendingDistUsd,
                 Number(
                   (ocoLimitBaseDist * activeTeamParams.meja1Oco.limitLegMult * newsLimitMult).toFixed(2)
                 )
               )
             );
-            const stopDist = Math.min(
+            let stopDist = Math.min(
               18,
               Math.max(
-                minStopLevel,
+                minSafePendingDistUsd,
                 Number(
                   (ocoStopBaseDist * activeTeamParams.meja1Oco.stopLegMult * newsStopMult).toFixed(2)
                 )
@@ -19637,10 +23032,10 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
 
             const limitOrderType: 'BUY_LIMIT' | 'SELL_LIMIT' = isBullishBias ? 'BUY_LIMIT' : 'SELL_LIMIT';
             const stopOrderType: 'BUY_STOP' | 'SELL_STOP' = isBullishBias ? 'BUY_STOP' : 'SELL_STOP';
-            const limitPrice = isBullishBias
+            let limitPrice = isBullishBias
               ? Number((liveBid - limitDist).toFixed(2))
               : Number((liveAsk + limitDist).toFixed(2));
-            const stopPrice = isBullishBias
+            let stopPrice = isBullishBias
               ? Number((liveAsk + stopDist).toFixed(2))
               : Number((liveBid - stopDist).toFixed(2));
 
@@ -19659,6 +23054,17 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
               liveSpread,
               meja5: activeTeamParams.meja5Risk,
             });
+            const ocoOpposesStrongMn = Boolean(
+              activeHtfCtx &&
+                ((isBullishBias && !activeHtfCtx.allowsLongs) ||
+                  (!isBullishBias && !activeHtfCtx.allowsShorts))
+            );
+            const effectiveOcoHtfLotMod =
+              ocoOpposesStrongMn && isApprovedFlipOverrideForOco
+                ? 0.5
+                : ocoOpposesStrongMn
+                  ? 0.0
+                  : activeHtfCtx?.lotSizeModifier ?? 1.0;
             const ocoLotAudit = computeServerAdaptiveLotAudit({
               equityIdr: liveEquityIdr,
               manualBaseBalanceIdr: baseBalanceIdr,
@@ -19675,6 +23081,8 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
                 sideCautionMode,
                 biasAlignmentStatus: activeIndicators.biasAlignmentStatus,
                 marketStructure: activeIndicators.marketStructure,
+                htfLotSizeModifier: effectiveOcoHtfLotMod,
+                htfContextLabel: activeHtfCtx?.contextLabel,
               },
             });
             liveLotAudit = ocoLotAudit;
@@ -19691,18 +23099,70 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
                   : `OCO ${executionBias}`;
             nextStatusLabel = `KONDISI 0: ${scoutModeTag} (${isBullishBias ? `BL -$${limitDist.toFixed(2)} / BS +$${stopDist.toFixed(2)}` : `SL +$${limitDist.toFixed(2)} / SS -$${stopDist.toFixed(2)}`}) · ${ocoExecutionLot.toFixed(2)} LOT (${ocoLotAudit.setupGrade}${ocoLotAudit.aPlusBoostApplied ? ` · AI ${ocoLotAudit.aiLotMultiplier.toFixed(2)}x` : ''})`;
 
-            const [limitRes, stopRes] = await Promise.all([
-              placeBrokerOrderBackend(gatewayUrl, apiKey, secretKey, accountId, {
-                type: limitOrderType,
-                volume: ocoExecutionLot,
-                price: limitPrice,
-              }),
-              placeBrokerOrderBackend(gatewayUrl, apiKey, secretKey, accountId, {
-                type: stopOrderType,
-                volume: ocoExecutionLot,
-                price: stopPrice,
-              }),
-            ]);
+            let [limitRes, stopRes] =
+              ocoExecutionLot <= 0
+                ? [
+                    { ok: false, error: 'HTF Context Block: lot OCO 0.00 (MN ADX > 30).' },
+                    { ok: false, error: 'HTF Context Block: lot OCO 0.00 (MN ADX > 30).' },
+                  ]
+                : await Promise.all([
+                    placeBrokerOrderBackend(gatewayUrl, apiKey, secretKey, accountId, {
+                      type: limitOrderType,
+                      volume: ocoExecutionLot,
+                      price: limitPrice,
+                    }),
+                    placeBrokerOrderBackend(gatewayUrl, apiKey, secretKey, accountId, {
+                      type: stopOrderType,
+                      volume: ocoExecutionLot,
+                      price: stopPrice,
+                    }),
+                  ]);
+
+            // Auto-retry sekali dengan pelebaran jarak aman spread jika hanya 1 kaki ditolak broker (mis. harga LIMIT terlalu dekat spread live Exness)
+            if (ocoExecutionLot > 0 && limitRes.ok !== stopRes.ok) {
+              const widenBuffer = Number(Math.max(0.55, observedQuoteSpread + 0.30).toFixed(2));
+              if (!limitRes.ok && !limitRes.rateLimited) {
+                const retryLimitDist = Number(Math.min(18, limitDist + widenBuffer).toFixed(2));
+                const retryLimitPrice = isBullishBias
+                  ? Number((liveBid - retryLimitDist).toFixed(2))
+                  : Number((liveAsk + retryLimitDist).toFixed(2));
+                const retryLimitRes = await placeBrokerOrderBackend(gatewayUrl, apiKey, secretKey, accountId, {
+                  type: limitOrderType,
+                  volume: ocoExecutionLot,
+                  price: retryLimitPrice,
+                });
+                if (retryLimitRes.ok) {
+                  limitRes = retryLimitRes;
+                  limitDist = retryLimitDist;
+                  limitPrice = retryLimitPrice;
+                  logs.push({
+                    division: '[1. OCO SETUP]',
+                    message: `[OCO AUTO-RETRY KAKI LIMIT] ${limitOrderType} berhasil dipulihkan pada jarak aman $${limitDist.toFixed(2)} (@ $${limitPrice.toFixed(2)}) setelah penolakan awal.`,
+                    type: 'cyber',
+                  });
+                }
+              } else if (!stopRes.ok && !stopRes.rateLimited) {
+                const retryStopDist = Number(Math.min(18, stopDist + widenBuffer).toFixed(2));
+                const retryStopPrice = isBullishBias
+                  ? Number((liveAsk + retryStopDist).toFixed(2))
+                  : Number((liveBid - retryStopDist).toFixed(2));
+                const retryStopRes = await placeBrokerOrderBackend(gatewayUrl, apiKey, secretKey, accountId, {
+                  type: stopOrderType,
+                  volume: ocoExecutionLot,
+                  price: retryStopPrice,
+                });
+                if (retryStopRes.ok) {
+                  stopRes = retryStopRes;
+                  stopDist = retryStopDist;
+                  stopPrice = retryStopPrice;
+                  logs.push({
+                    division: '[1. OCO SETUP]',
+                    message: `[OCO AUTO-RETRY KAKI STOP] ${stopOrderType} berhasil dipulihkan pada jarak aman $${stopDist.toFixed(2)} (@ $${stopPrice.toFixed(2)}) setelah penolakan awal.`,
+                    type: 'cyber',
+                  });
+                }
+              }
+            }
 
             if (limitRes.ok && stopRes.ok) {
               teamOpsCounters.ocoPlaced += 1;
@@ -19755,7 +23215,10 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
                   : useNewsDirectionOverride
                     ? 'NEWS_AI_OVERRIDE'
                     : 'TOP_DOWN_OCO',
-                overrideBias: useProactiveScoutOverride || useNewsDirectionOverride ? executionBias : null,
+                overrideBias:
+                  useProactiveScoutOverride || useNewsDirectionOverride
+                    ? executionBias
+                    : null,
                 authorizedBy: useProactiveScoutOverride
                   ? 'AI_INDICATOR'
                   : useNewsDirectionOverride
@@ -19783,18 +23246,26 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
                 ],
               });
               persistAccountActivePendingConfig(accountId, engineState.activePendingConfig);
+              const limitSlPrice = isBullishBias
+                ? Number((limitPrice - adaptiveSlPriceDist).toFixed(2))
+                : Number((limitPrice + adaptiveSlPriceDist).toFixed(2));
+              const limitTpPrice = isBullishBias
+                ? Number((limitPrice + limitDist * 2).toFixed(2))
+                : Number((limitPrice - limitDist * 2).toFixed(2));
+              const stopSlPrice = isBullishBias
+                ? Number((stopPrice - adaptiveSlPriceDist).toFixed(2))
+                : Number((stopPrice + adaptiveSlPriceDist).toFixed(2));
+              const stopTpPrice = isBullishBias
+                ? Number((stopPrice + stopDist * 2).toFixed(2))
+                : Number((stopPrice - stopDist * 2).toFixed(2));
               placedPendingOrders.push(
                 {
                   orderId: limitOrderId,
                   direction: dirSide,
                   orderType: limitOrderType,
                   price: limitPrice,
-                  sl: isBullishBias
-                    ? Number((limitPrice - adaptiveSlPriceDist).toFixed(2))
-                    : Number((limitPrice + adaptiveSlPriceDist).toFixed(2)),
-                  tp: isBullishBias
-                    ? Number((limitPrice + limitDist * 2).toFixed(2))
-                    : Number((limitPrice - limitDist * 2).toFixed(2)),
+                  sl: limitSlPrice,
+                  tp: limitTpPrice,
                   volume: ocoExecutionLot,
                   createdAt: createdIso,
                 },
@@ -19803,13 +23274,31 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
                   direction: dirSide,
                   orderType: stopOrderType,
                   price: stopPrice,
-                  sl: isBullishBias
-                    ? Number((stopPrice - adaptiveSlPriceDist).toFixed(2))
-                    : Number((stopPrice + adaptiveSlPriceDist).toFixed(2)),
-                  tp: isBullishBias
-                    ? Number((stopPrice + stopDist * 2).toFixed(2))
-                    : Number((stopPrice - stopDist * 2).toFixed(2)),
+                  sl: stopSlPrice,
+                  tp: stopTpPrice,
                   volume: ocoExecutionLot,
+                  createdAt: createdIso,
+                }
+              );
+              pendingOrders.push(
+                {
+                  id: limitOrderId,
+                  symbol: 'XAUUSD',
+                  orderType: limitOrderType,
+                  volume: ocoExecutionLot,
+                  price: limitPrice,
+                  sl: limitSlPrice,
+                  tp: limitTpPrice,
+                  createdAt: createdIso,
+                },
+                {
+                  id: stopOrderId,
+                  symbol: 'XAUUSD',
+                  orderType: stopOrderType,
+                  volume: ocoExecutionLot,
+                  price: stopPrice,
+                  sl: stopSlPrice,
+                  tp: stopTpPrice,
                   createdAt: createdIso,
                 }
               );
@@ -19901,8 +23390,193 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
             }
           }
         }
-        // 11. OCO ALREADY ARMED & WAITING FILL (< meja6ExpiryMs)
+        // 11. OCO ALREADY ARMED & WAITING FILL (< meja6ExpiryMs) — + SINGLE-LEG ORPHAN AUTO-HEAL
         else if (pendingOrders.length > 0) {
+          // Single-Leg Orphan Auto-Heal: Jika hanya 1 kaki pending aktif di broker (mis. hanya STOP atau hanya LIMIT),
+          // pulihkan kaki pasangannya agar bracket LIMIT + STOP selalu lengkap.
+          if (pendingOrders.length === 1 && !cancelledDueToInvalidation) {
+            const existingLeg = pendingOrders[0];
+            const existingType = String(existingLeg.orderType || '').toUpperCase();
+            const existingIsBuy = existingType.startsWith('BUY');
+            const existingIsSell = existingType.startsWith('SELL');
+            const existingIsLimit = existingType.includes('LIMIT');
+            const existingBias: EffectiveDirectionalBias = existingIsBuy
+              ? 'BULLISH'
+              : existingIsSell
+                ? 'BEARISH'
+                : 'HOLD';
+            const healScoutEval = evaluateLiveProactiveScout(activeIndicators, pendingOrders);
+            const healOverrideOk = Boolean(
+              healScoutEval.snapshot.auditorVerdict === 'APPROVED_COMMAND_OCO' ||
+                healScoutEval.snapshot.auditorVerdict === 'APPROVED_OVERRIDE_OCO' ||
+                engineState.activePendingConfig?.origin === 'REVERSE_TRAIL_OVERRIDE' ||
+                engineState.activePendingConfig?.origin === 'PROACTIVE_SCOUT_OVERRIDE' ||
+                engineState.activePendingConfig?.origin === 'NEWS_AI_OVERRIDE'
+            );
+            const healCrossNetting =
+              existingBias === 'BULLISH' || existingBias === 'BEARISH'
+                ? hasOpposingPositionAcrossTeams(
+                    allBrokerPositions,
+                    existingBias === 'BULLISH' ? 'BUY' : 'SELL',
+                    false,
+                    pendingOrders
+                  )
+                : { blocked: true, opposingTeam: '', opposingSource: 'NONE' as const, reason: '' };
+            const healSidePaused =
+              (existingBias === 'BULLISH' && meja2Cfg.cautionMode === 'PAUSE_SIDE') ||
+              (existingBias === 'BEARISH' && meja3Cfg.cautionMode === 'PAUSE_SIDE');
+            const healCanRun =
+              (existingBias === 'BULLISH' || existingBias === 'BEARISH') &&
+              !tickMeja7FailClosed.failClosedActive &&
+              !activeIndicators.atrVolatilitySynergy?.blocksNewEntry &&
+              !healCrossNetting.blocked &&
+              !healSidePaused &&
+              activeAuditorCooldownUntil <= now &&
+              (Boolean(activeIndicators.entryAllowed) || healOverrideOk);
+
+            if (healCanRun) {
+              const isBullHeal = existingBias === 'BULLISH';
+              const missingType: 'BUY_LIMIT' | 'BUY_STOP' | 'SELL_LIMIT' | 'SELL_STOP' = existingIsLimit
+                ? isBullHeal
+                  ? 'BUY_STOP'
+                  : 'SELL_STOP'
+                : isBullHeal
+                  ? 'BUY_LIMIT'
+                  : 'SELL_LIMIT';
+              const missingIsLimit = missingType.includes('LIMIT');
+              const healNewsSteering = resolveActiveNewsOcoSteering(now);
+              const healDist = missingIsLimit
+                ? Math.min(
+                    18,
+                    Math.max(
+                      minSafePendingDistUsd,
+                      Number(
+                        (
+                          activeIndicators.limitLegDistanceUsd *
+                          activeTeamParams.meja1Oco.limitLegMult *
+                          (healNewsSteering.isSteeringDistance ? healNewsSteering.limitDistanceMult : 1)
+                        ).toFixed(2)
+                      )
+                    )
+                  )
+                : Math.min(
+                    18,
+                    Math.max(
+                      minSafePendingDistUsd,
+                      Number(
+                        (
+                          activeIndicators.stopLegDistanceUsd *
+                          activeTeamParams.meja1Oco.stopLegMult *
+                          (healNewsSteering.isSteeringDistance ? healNewsSteering.stopDistanceMult : 1)
+                        ).toFixed(2)
+                      )
+                    )
+                  );
+              let healPrice =
+                missingType === 'BUY_LIMIT'
+                  ? Number((liveBid - healDist).toFixed(2))
+                  : missingType === 'SELL_LIMIT'
+                    ? Number((liveAsk + healDist).toFixed(2))
+                    : missingType === 'BUY_STOP'
+                      ? Number((liveAsk + healDist).toFixed(2))
+                      : Number((liveBid - healDist).toFixed(2));
+              const healLot = Math.max(0.01, Number(existingLeg.volume) || effectiveLotSize || 0.01);
+              let healRes = await placeBrokerOrderBackend(gatewayUrl, apiKey, secretKey, accountId, {
+                type: missingType,
+                volume: healLot,
+                price: healPrice,
+              });
+              if (!healRes.ok && !healRes.rateLimited) {
+                const widenHealDist = Number(Math.min(18, healDist + Math.max(0.55, observedQuoteSpread + 0.30)).toFixed(2));
+                const widenedHealPrice =
+                  missingType === 'BUY_LIMIT'
+                    ? Number((liveBid - widenHealDist).toFixed(2))
+                    : missingType === 'SELL_LIMIT'
+                      ? Number((liveAsk + widenHealDist).toFixed(2))
+                      : missingType === 'BUY_STOP'
+                        ? Number((liveAsk + widenHealDist).toFixed(2))
+                        : Number((liveBid - widenHealDist).toFixed(2));
+                const retryHealRes = await placeBrokerOrderBackend(gatewayUrl, apiKey, secretKey, accountId, {
+                  type: missingType,
+                  volume: healLot,
+                  price: widenedHealPrice,
+                });
+                if (retryHealRes.ok) {
+                  healRes = retryHealRes;
+                  healPrice = widenedHealPrice;
+                }
+              }
+              if (healRes.ok) {
+                const healAtMs = Date.now();
+                const healIso = new Date(healAtMs).toISOString();
+                const healPrefix =
+                  missingType === 'BUY_LIMIT'
+                    ? 'BL'
+                    : missingType === 'SELL_LIMIT'
+                      ? 'SL'
+                      : missingType === 'BUY_STOP'
+                        ? 'BS'
+                        : 'SS';
+                const healOrderId = healRes.orderId || `${healPrefix}-${healAtMs}`;
+                const healSlDist = Number(
+                  Math.max(
+                    1.2,
+                    computeScaledAdaptiveSlUsd(
+                      activeIndicators.adxM1,
+                      isBullHeal ? meja2Cfg.slScaleMult : meja3Cfg.slScaleMult
+                    ).slUsd
+                  ).toFixed(2)
+                );
+                const healSl = isBullHeal
+                  ? Number((healPrice - healSlDist).toFixed(2))
+                  : Number((healPrice + healSlDist).toFixed(2));
+                const healTp = isBullHeal
+                  ? Number((healPrice + healDist * 2).toFixed(2))
+                  : Number((healPrice - healDist * 2).toFixed(2));
+                engineState.pendingOrderTimestamps[healOrderId] =
+                  engineState.pendingOrderTimestamps[existingLeg.id] ?? healAtMs;
+                if (engineState.activePendingConfig) {
+                  engineState.activePendingConfig.orders[healOrderId] = {
+                    orderId: healOrderId,
+                    orderType: missingType,
+                    price: healPrice,
+                    distanceUsd: healDist,
+                    volume: healLot,
+                    source: 'OCO',
+                    placedAt: engineState.pendingOrderTimestamps[healOrderId],
+                  };
+                  persistAccountActivePendingConfig(accountId, engineState.activePendingConfig);
+                }
+                pendingOrders.push({
+                  id: healOrderId,
+                  symbol: 'XAUUSD',
+                  orderType: missingType,
+                  volume: healLot,
+                  price: healPrice,
+                  sl: healSl,
+                  tp: healTp,
+                  createdAt: healIso,
+                });
+                placedPendingOrders.push({
+                  orderId: healOrderId,
+                  direction: isBullHeal ? 'BUY' : 'SELL',
+                  orderType: missingType,
+                  price: healPrice,
+                  sl: healSl,
+                  tp: healTp,
+                  volume: healLot,
+                  createdAt: healIso,
+                });
+                audioEvents.radarBreakout = true;
+                logs.push({
+                  division: '[1. OCO SETUP]',
+                  message: `[OCO AUTO-HEAL KAKI HILANG] Terdeteksi hanya ${existingType} #${existingLeg.id} aktif -> otomatis memasang pasangan ${missingType} @ $${healPrice.toFixed(2)} (${healLot.toFixed(2)} Lot) agar bracket LIMIT + STOP lengkap.`,
+                  type: 'cyber',
+                });
+              }
+            }
+          }
+
           let maxAgeMs = 0;
           for (const po of pendingOrders) {
             const age = Math.max(0, now - (engineState.pendingOrderTimestamps[po.id] ?? now));
@@ -19913,12 +23587,16 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
           const remSec = String(remSecTotal % 60).padStart(2, '0');
           const armedIsBull = pendingOrders.every((po) => String(po.orderType || '').toUpperCase().startsWith('BUY'));
           const armedIsBear = pendingOrders.every((po) => String(po.orderType || '').toUpperCase().startsWith('SELL'));
+          const armedHasLimit = pendingOrders.some((po) => String(po.orderType || '').toUpperCase().includes('LIMIT'));
+          const armedHasStop = pendingOrders.some((po) => String(po.orderType || '').toUpperCase().includes('STOP'));
           const armedOverrideTag =
-            engineState.activePendingConfig?.origin === 'PROACTIVE_SCOUT_OVERRIDE'
-              ? 'FLIP OVERRIDE '
-              : engineState.activePendingConfig?.origin === 'NEWS_AI_OVERRIDE'
-                ? 'NEWS AI '
-                : '';
+            engineState.activePendingConfig?.origin === 'REVERSE_TRAIL_OVERRIDE'
+              ? 'REVERSE TRAIL '
+              : engineState.activePendingConfig?.origin === 'PROACTIVE_SCOUT_OVERRIDE'
+                ? 'FLIP OVERRIDE '
+                : engineState.activePendingConfig?.origin === 'NEWS_AI_OVERRIDE'
+                  ? 'NEWS AI '
+                  : '';
           const armedOrdersCfg = Object.values(engineState.activePendingConfig?.orders || {});
           const armedLimitDist =
             armedOrdersCfg.find((o) => String(o.orderType).includes('LIMIT'))?.distanceUsd ??
@@ -19926,11 +23604,12 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
           const armedStopDist =
             armedOrdersCfg.find((o) => String(o.orderType).includes('STOP'))?.distanceUsd ??
             activeIndicators.stopLegDistanceUsd;
-          const armedLabel = armedIsBull
-            ? `BUY LIMIT -$${armedLimitDist.toFixed(2)} + BUY STOP +$${armedStopDist.toFixed(2)}`
-            : armedIsBear
-              ? `SELL LIMIT +$${armedLimitDist.toFixed(2)} + SELL STOP -$${armedStopDist.toFixed(2)}`
-              : `${activeIndicators.ocoBracketPairLabel}`;
+          const armedLabel =
+            armedIsBull && armedHasLimit && armedHasStop
+              ? `BUY LIMIT -$${armedLimitDist.toFixed(2)} + BUY STOP +$${armedStopDist.toFixed(2)}`
+              : armedIsBear && armedHasLimit && armedHasStop
+                ? `SELL LIMIT +$${armedLimitDist.toFixed(2)} + SELL STOP -$${armedStopDist.toFixed(2)}`
+                : pendingOrders.map((po) => String(po.orderType || '').replace('_', ' ')).join(' + ');
 
           nextCondition = 'KONDISI_0_OCO_ACTIVE';
           nextActiveDesk = 1;
@@ -20197,6 +23876,26 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
     ? `6-TF ${effectiveIndicators.topDown.totalScore}/${effectiveIndicators.topDown.minScoreRequired} · ${effectiveIndicators.topDown.consensusBias}`
     : `Bias OCO ${effectiveIndicators.effectiveBias}`;
   const tickGeminiSyncMeta = buildGeminiAuditorSyncMeta(finalTickResolved);
+  const effectivePendingOrdersMap = new Map<string, CrossTeamPendingOrderLike>();
+  for (const po of pendingOrders) {
+    const key = String(po.id || `${po.orderType}-${po.price}`);
+    effectivePendingOrdersMap.set(key, po);
+  }
+  for (const po of placedPendingOrders) {
+    const key = String(po.orderId || `${po.orderType}-${po.price}`);
+    if (!effectivePendingOrdersMap.has(key)) {
+      effectivePendingOrdersMap.set(key, {
+        id: po.orderId,
+        orderType: po.orderType,
+        direction: po.direction,
+      });
+    }
+  }
+  const effectivePendingOrdersForTick: CrossTeamPendingOrderLike[] = Array.from(
+    effectivePendingOrdersMap.values()
+  );
+  engineState.lastKnownAllPositions = allBrokerPositions.slice();
+  engineState.lastKnownPendingOrders = effectivePendingOrdersForTick.slice();
   const ringTickRes = await evaluateAndRunRingSquad({
     nowMs: now,
     m15Bars: cachedStructureBars.M15,
@@ -20241,7 +23940,18 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
     buyCautionMode: finalTickResolved.teamDeskParams.meja2Buy.cautionMode,
     sellCautionMode: finalTickResolved.teamDeskParams.meja3Sell.cautionMode,
     isWeekendWita: wita.isWeekend,
+    meja7FailClosed: tickMeja7FailClosed.failClosedActive,
+    meja7FailClosedReason: tickMeja7FailClosed.reason,
+    htfContext: effectiveIndicators.htfContextGuard ?? null,
     allBrokerPositions,
+    pendingOcoOrders: effectivePendingOrdersForTick,
+    crossTeamNettingEvaluator: (candidateDir) =>
+      hasOpposingPositionAcrossTeams(
+        allBrokerPositions,
+        candidateDir,
+        true,
+        effectivePendingOrdersForTick
+      ),
     recentClosedDeals: recentClosed,
     allowLiveExecution: !wita.isWeekend,
     placeLiveMarketOrder: async ({ direction, volume, sl, tp, comment }) =>
@@ -20264,6 +23974,22 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
       type: rLog.type,
     });
   }
+  const effectiveAllBrokerPositionsForApproval = allBrokerPositions.slice();
+  if (
+    ringTickRes.snapshot.activeTrade &&
+    !effectiveAllBrokerPositionsForApproval.some((p) => p.id === ringTickRes.snapshot.activeTrade!.ticketId)
+  ) {
+    effectiveAllBrokerPositionsForApproval.push({
+      id: ringTickRes.snapshot.activeTrade.ticketId,
+      direction: ringTickRes.snapshot.activeTrade.direction,
+      volume: ringTickRes.snapshot.activeTrade.lotSize,
+      openPrice: ringTickRes.snapshot.activeTrade.entryPrice,
+      sl: ringTickRes.snapshot.activeTrade.slPrice,
+      tp: ringTickRes.snapshot.activeTrade.tpPrice,
+      comment: 'ICT_RING_SQUAD',
+    });
+  }
+  engineState.lastKnownAllPositions = effectiveAllBrokerPositionsForApproval.slice();
   const tickAntiDeadlockSnapshot: AuditorAntiDeadlockSnapshot = {
     ...tickAntiDeadlockRes.snapshot,
     ringSquadGuard: ringTickRes.snapshot.antiDeadlock,
@@ -20278,10 +24004,24 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
     isOcoSessionLocked: Boolean(tickSessionTargetsSnap.oco.locked),
     auditorCooldownActive: activeAuditorCooldownUntil > now,
     newsIntel: tickNewsSnap,
+    htfContext: effectiveIndicators.htfContextGuard ?? null,
+    openPositions: effectiveAllBrokerPositionsForApproval,
+    pendingOrders: effectivePendingOrdersForTick,
   });
   for (const apLog of tickDualTeamApprovalRes.emittedLogs) {
     logs.push(apLog);
   }
+
+  runtimeStateStore.recordTickSuccess(accountId, now);
+  runtimeStateStore.updateAccountRecoverySnapshot({
+    accountId,
+    openPositionIds: allBrokerPositions.map((p) => p.id).filter(Boolean),
+    pendingOrderIds: pendingOrders.map((po) => po.id).filter(Boolean),
+    lastOcoPlacedAt: engineState.lastOcoPlacedAt || 0,
+    consecutiveWins: engineState.learning?.consecutiveWins ?? 0,
+    consecutiveLosses: engineState.learning?.consecutiveLosses ?? 0,
+    savedAt: new Date(now).toISOString(),
+  });
 
   return res.json({
     success: true,
@@ -20327,6 +24067,7 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
       sessionAdxOperators: finalTickResolved.sessionAdxOperators,
       activeBiasMandate: finalTickResolved.activeBiasMandate,
       sessionBiasMandates: finalTickResolved.sessionBiasMandates,
+      sessionBiasPredictions: finalTickResolved.sessionBiasPredictions,
       effectiveBias: effectiveIndicators.effectiveBias,
       biasAlignmentStatus: effectiveIndicators.biasAlignmentStatus,
       priorityLeg: effectiveIndicators.priorityLeg,
@@ -20354,12 +24095,13 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
       pullbackReversal: effectiveIndicators.pullbackReversal,
       liquiditySweep: effectiveIndicators.liquiditySweep,
       downTopFlip: effectiveIndicators.downTopFlip,
+      htfContextGuard: effectiveIndicators.htfContextGuard,
       atrVolatilitySynergy: effectiveIndicators.atrVolatilitySynergy,
       scoutRelayEvent,
       lastScoutRelayEvent: engineState.lastScoutRelayEvent,
       flipVetoEvent,
-      lastFlipVetoEvent: engineState.lastFlipVetoEvent ?? lastGlobalFlipVetoEvent,
-      recentFlipVetoes: recentFlipVetoesHistory,
+      lastFlipVetoEvent: engineState.lastFlipVetoEvent ?? runtimeStateStore.getLastFlipVetoEvent(),
+      recentFlipVetoes: runtimeStateStore.getRecentFlipVetoes(),
       sharpBrief: effectiveIndicators.sharpBrief,
       liveExnessCapital: liveCapital,
       meetingSession: engineState.meetingSession,
@@ -20400,6 +24142,7 @@ app.post('/api/exness/engine-tick', async (req: Request, res: Response) => {
   });
   });
   } catch (err: any) {
+    runtimeStateStore.recordBrokerError(err?.message || 'Internal engine-tick error');
     return res.status(500).json({
       success: false,
       statusCode: 500,
@@ -20431,6 +24174,7 @@ app.get('/api/auditor/status', (_req: Request, res: Response) => {
     sessionAdxOperators: resolved.sessionAdxOperators,
     activeBiasMandate: resolved.activeBiasMandate,
     sessionBiasMandates: resolved.sessionBiasMandates,
+    sessionBiasPredictions: resolved.sessionBiasPredictions,
     teamDeskParams: resolved.teamDeskParams,
     deskDirectives: resolved.deskDirectives,
     slRiskDirectives: resolved.slRiskDirectives,
@@ -20444,13 +24188,128 @@ app.get('/api/auditor/status', (_req: Request, res: Response) => {
       nowStatusMs,
       getLatestRingSquadSnapshot()?.antiDeadlock
     ),
-    dualTeamEntryApproval: latestDualTeamEntryApproval,
+    dualTeamEntryApproval: runtimeStateStore.getLatestDualTeamApproval(),
+    geminiCircuitBreaker: geminiCircuitBreaker.getSnapshot(nowStatusMs),
+    meja7FailClosed: getCurrentMeja7FailClosedStatus(nowStatusMs),
     updatedAt:
       resolved.authoritativeUpdatedAt > 0
         ? new Date(resolved.authoritativeUpdatedAt).toISOString()
         : '',
     lessons: auditorLessonMemory.slice(0, 12),
     crossDeskLearning: latestCrossDeskLearning,
+    fiveDaySessionHistory: computeFiveDaySessionHistoryProfile(nowStatusMs),
+  });
+});
+
+app.get('/api/auditor/session-bias-predictions', async (_req: Request, res: Response) => {
+  const nowMs = Date.now();
+  const resolved = resolveActiveAuditorRules(nowMs);
+  if (Number(cachedAdxSnapshot?.adx14 || 0) <= 0) {
+    try {
+      await fetchM15IndicatorsSnapshot(
+        resolved.activeSessionParams.adxH4,
+        resolved.activeSessionParams,
+        resolved.activeOrderMode,
+        resolved.activeAdxOperator,
+        resolved.activeBiasMandate
+      );
+    } catch {
+      // ignore warmup error and synthesize from available snapshot
+    }
+  }
+  const synth = synthesizePreSessionBiasPredictions({
+    nowMs,
+    reason: 'MANUAL_REFRESH',
+    forceRefresh: false,
+  });
+  const latestResolved = resolveActiveAuditorRules(nowMs);
+  const newsSnap = getLiveMeja6NewsIntelSnapshot(nowMs);
+  return res.json({
+    success: true,
+    activeSession: latestResolved.activeSession,
+    sessionClock: getServerGlobalSessionClock(new Date(nowMs)),
+    updated: synth.updated,
+    sessionBiasMandates: latestResolved.sessionBiasMandates,
+    sessionBiasPredictions: latestResolved.sessionBiasPredictions,
+    fiveDayHistory: computeFiveDaySessionHistoryProfile(nowMs),
+    newsSentiment: {
+      xauBias: newsSnap.aiAnalysis?.xauBias ?? 'NEUTRAL',
+      confidence: Number(newsSnap.aiAnalysis?.confidence ?? 0),
+      volatilityLevel: newsSnap.aiAnalysis?.volatilityLevel ?? 'LOW',
+      bySession: buildNewsCatalystSummaryBySession(newsSnap, nowMs),
+    },
+    macroMicroStructure: {
+      macroMicroBias: cachedAdxSnapshot?.topDown?.macroMicroBias ?? null,
+      h4: cachedAdxSnapshot?.topDown?.timeframes?.find((t) => t.tf === 'H4') ?? null,
+      h1: cachedAdxSnapshot?.topDown?.timeframes?.find((t) => t.tf === 'H1') ?? null,
+      m15: cachedAdxSnapshot?.topDown?.timeframes?.find((t) => t.tf === 'M15') ?? null,
+      marketStructure: cachedAdxSnapshot?.marketStructure ?? null,
+      pullbackReversal: cachedAdxSnapshot?.pullbackReversal ?? null,
+      liquiditySweep: cachedAdxSnapshot?.liquiditySweep ?? null,
+    },
+  });
+});
+
+app.post('/api/auditor/session-bias-predictions/refresh', async (req: Request, res: Response) => {
+  const nowMs = Date.now();
+  let historyReplaced = false;
+  if (req.body?.replaceFiveDayHistory === true) {
+    recentClosedTrades5d = [];
+    historyReplaced = true;
+  }
+  if (Array.isArray(req.body?.trades) && req.body.trades.length > 0) {
+    ingestTradesIntoFiveDayHistory(req.body.trades, nowMs);
+  } else if (historyReplaced) {
+    savePersistedAuditorSharedState();
+  }
+  const resolved = resolveActiveAuditorRules(nowMs);
+  if (req.body?.refreshIndicators !== false) {
+    try {
+      await fetchM15IndicatorsSnapshot(
+        resolved.activeSessionParams.adxH4,
+        resolved.activeSessionParams,
+        resolved.activeOrderMode,
+        resolved.activeAdxOperator,
+        resolved.activeBiasMandate
+      );
+    } catch {
+      // ignore live market fetch issue and proceed with cached snapshot
+    }
+  }
+  const synth = synthesizePreSessionBiasPredictions({
+    nowMs,
+    reason: 'MANUAL_REFRESH',
+    forceRefresh: req.body?.forceRefresh !== false,
+  });
+  const afterSynth = resolveActiveAuditorRules(nowMs);
+  const conflictRes = evaluatePreSessionLiveConflictFallback({
+    nowMs,
+    resolved: afterSynth,
+    indicators: cachedAdxSnapshot,
+    rolledOver: false,
+  });
+  const latestResolved = resolveActiveAuditorRules(nowMs);
+  const newsSnap = getLiveMeja6NewsIntelSnapshot(nowMs);
+  return res.json({
+    success: true,
+    activeSession: latestResolved.activeSession,
+    updated: synth.updated || conflictRes.downgraded,
+    liveConflictFallback: conflictRes.downgraded ? conflictRes.reason : null,
+    sessionBiasMandates: latestResolved.sessionBiasMandates,
+    sessionBiasPredictions: latestResolved.sessionBiasPredictions,
+    fiveDayHistory: computeFiveDaySessionHistoryProfile(nowMs),
+    newsSentiment: {
+      xauBias: newsSnap.aiAnalysis?.xauBias ?? 'NEUTRAL',
+      confidence: Number(newsSnap.aiAnalysis?.confidence ?? 0),
+      volatilityLevel: newsSnap.aiAnalysis?.volatilityLevel ?? 'LOW',
+      bySession: buildNewsCatalystSummaryBySession(newsSnap, nowMs),
+    },
+    macroMicroStructure: {
+      macroMicroBias: cachedAdxSnapshot?.topDown?.macroMicroBias ?? null,
+      marketStructure: cachedAdxSnapshot?.marketStructure ?? null,
+      pullbackReversal: cachedAdxSnapshot?.pullbackReversal ?? null,
+      liquiditySweep: cachedAdxSnapshot?.liquiditySweep ?? null,
+    },
   });
 });
 
@@ -20468,6 +24327,15 @@ app.post('/api/auditor/sync', async (req: Request, res: Response) => {
   const incomingBiasMandates = hasBiasMandatesField
     ? sanitizeServerAllSessionBiasMandates(req.body.sessionBiasMandates)
     : latestSyncedBiasMandates;
+  const hasBiasPredictionsField = Boolean(
+    req.body?.sessionBiasPredictions && typeof req.body.sessionBiasPredictions === 'object'
+  );
+  const incomingBiasPredictions = hasBiasPredictionsField
+    ? sanitizeServerAllSessionBiasPredictions(
+        req.body.sessionBiasPredictions,
+        latestSyncedBiasPredictions
+      )
+    : latestSyncedBiasPredictions;
   const hasTeamDeskParamsField = Boolean(req.body?.teamDeskParams && typeof req.body.teamDeskParams === 'object');
   const incomingTeamDeskParams = hasTeamDeskParamsField
     ? sanitizeServerTeamDeskParams(req.body.teamDeskParams, latestSyncedTeamDeskParams)
@@ -20527,11 +24395,20 @@ app.post('/api/auditor/sync', async (req: Request, res: Response) => {
       manualBaseChanged = true;
     }
   }
-  // Always ingest Firebase trade history for cross-desk XAUUSD learning even if client params are older/uninitialized
+  // Always ingest Firebase trade history for cross-desk XAUUSD learning & 5-day rolling session bias even if client params are older/uninitialized
   if (Array.isArray(req.body?.learningTrades) && req.body.learningTrades.length > 0) {
     const computedProfile = computeCrossDeskLearningProfile(req.body.learningTrades);
     if (computedProfile) {
       latestCrossDeskLearning = computedProfile;
+      manualBaseChanged = true;
+    }
+    const hist5dRes = ingestTradesIntoFiveDayHistory(req.body.learningTrades, now);
+    if (hist5dRes.changed) {
+      synthesizePreSessionBiasPredictions({
+        nowMs: now,
+        reason: 'HISTORY_UPDATE',
+        forceRefresh: false,
+      });
       manualBaseChanged = true;
     }
   }
@@ -20561,6 +24438,7 @@ app.post('/api/auditor/sync', async (req: Request, res: Response) => {
       sessionAdxOperators: resolved.sessionAdxOperators,
       activeBiasMandate: resolved.activeBiasMandate,
       sessionBiasMandates: resolved.sessionBiasMandates,
+      sessionBiasPredictions: resolved.sessionBiasPredictions,
       teamDeskParams: resolved.teamDeskParams,
       deskDirectives: resolved.deskDirectives,
       slRiskDirectives: resolved.slRiskDirectives,
@@ -20590,6 +24468,9 @@ app.post('/api/auditor/sync', async (req: Request, res: Response) => {
         orderModes: req.body.directive.orderModes ?? (hasOrderModesField ? incomingOrderModes : undefined),
         adxOperators: req.body.directive.adxOperators ?? (hasAdxOperatorsField ? incomingAdxOperators : undefined),
         biasMandates: req.body.directive.biasMandates ?? (hasBiasMandatesField ? incomingBiasMandates : undefined),
+        sessionBiasPredictions:
+          req.body.directive.sessionBiasPredictions ??
+          (hasBiasPredictionsField ? incomingBiasPredictions : undefined),
         teamDeskParams: req.body.directive.teamDeskParams ?? (hasTeamDeskParamsField ? incomingTeamDeskParams : undefined),
         deskDirectives: req.body.directive.deskDirectives ?? (hasDeskDirectivesField ? incomingDeskDirectives : undefined),
         slRiskDirectives: req.body.directive.slRiskDirectives ?? (hasSlRiskDirectivesField ? incomingSlRiskDirectives : undefined),
@@ -20659,6 +24540,7 @@ app.post('/api/auditor/sync', async (req: Request, res: Response) => {
     latestSyncedOrderModes = { ...DEFAULT_SESSION_ORDER_MODES };
     latestSyncedAdxOperators = { ...DEFAULT_SESSION_ADX_OPERATORS };
     latestSyncedBiasMandates = { ...DEFAULT_SESSION_BIAS_MANDATES };
+    latestSyncedBiasPredictions = createDefaultServerBiasPredictions(currSessSync);
     latestSyncedTeamDeskParams = sanitizeServerTeamDeskParams(DEFAULT_TEAM_DESK_PARAMS);
     latestSyncedDeskDirectives = { ...DEFAULT_DESK_DIRECTIVES };
     latestSyncedSlRiskDirectives = sanitizeServerSlRiskDirectives(DEFAULT_SL_RISK_DIRECTIVES);
@@ -20677,8 +24559,13 @@ app.post('/api/auditor/sync', async (req: Request, res: Response) => {
     if (hasAdxOperatorsField) {
       latestSyncedAdxOperators = effectiveAdxOperators;
     }
-    if (hasBiasMandatesField) {
+    const isSyncBiasStrictlyNewer =
+      authoritativeTs <= 0 || (incomingUpdatedAt > 0 && incomingUpdatedAt > authoritativeTs + 500);
+    if (hasBiasMandatesField && isSyncBiasStrictlyNewer) {
       latestSyncedBiasMandates = effectiveBiasMandates;
+    }
+    if (hasBiasPredictionsField && isSyncBiasStrictlyNewer) {
+      latestSyncedBiasPredictions = incomingBiasPredictions;
     }
     if (hasTeamDeskParamsField) {
       latestSyncedTeamDeskParams = effectiveTeamDeskParams;
@@ -20692,10 +24579,20 @@ app.post('/api/auditor/sync', async (req: Request, res: Response) => {
     latestSyncedUpdatedAt = Math.max(latestSyncedUpdatedAt, incomingUpdatedAt || now);
   }
 
+  const currSess = getWitaTradingSession(new Date(now));
+  const activeSessionRulesChanged =
+    forceReset ||
+    describeSingleSessionParamDiffs(latestSyncedSessionParams[currSess], incoming[currSess]).length > 0 ||
+    (hasOrderModesField && latestSyncedOrderModes[currSess] !== effectiveOrderModes[currSess]) ||
+    (hasAdxOperatorsField && latestSyncedAdxOperators[currSess] !== effectiveAdxOperators[currSess]) ||
+    (hasBiasMandatesField && latestSyncedBiasMandates[currSess] !== effectiveBiasMandates[currSess]) ||
+    (hasTeamDeskParamsField &&
+      JSON.stringify(latestSyncedTeamDeskParams.meja1Oco) !==
+        JSON.stringify(effectiveTeamDeskParams.meja1Oco));
+
   latestSyncedSessionParams = incoming;
   savePersistedAuditorSharedState();
 
-  const currSess = getWitaTradingSession(new Date(now));
   const syncToState = (st: AccountBackendEngineState) => {
     st.sessionParams = incoming;
     st.sessionOrderModes = latestSyncedOrderModes;
@@ -20706,7 +24603,7 @@ app.post('/api/auditor/sync', async (req: Request, res: Response) => {
     st.biasMandate = latestSyncedBiasMandates[currSess];
     st.activeSession = currSess;
     st.learning.currentAdxThreshold = incoming[currSess].adxH4;
-    if (paramsChanged || orderModesChanged || adxOperatorsChanged || biasMandatesChanged || teamParamsChanged || forceReset) {
+    if (activeSessionRulesChanged) {
       st.pendingRulesUpdateRefresh = true;
     }
     if (hasCooldownField || forceReset) st.auditorCooldownUntil = clampedAuditorCooldown;
@@ -20720,9 +24617,11 @@ app.post('/api/auditor/sync', async (req: Request, res: Response) => {
       syncToState(st);
     }
   }
-  cachedAdxSnapshot.expiresAt = 0;
+  if (activeSessionRulesChanged) {
+    cachedAdxSnapshot.expiresAt = 0;
+  }
   const pendingReconciliation =
-    !forceReset && (paramsChanged || orderModesChanged || adxOperatorsChanged || biasMandatesChanged || teamParamsChanged || hasCooldownField)
+    !forceReset && (activeSessionRulesChanged || hasCooldownField)
       ? await tryAutoReconcileAccountAfterAudit(accountId || undefined)
       : [];
   res.json({
@@ -20737,6 +24636,7 @@ app.post('/api/auditor/sync', async (req: Request, res: Response) => {
     sessionAdxOperators: latestSyncedAdxOperators,
     activeBiasMandate: latestSyncedBiasMandates[currSess],
     sessionBiasMandates: latestSyncedBiasMandates,
+    sessionBiasPredictions: latestSyncedBiasPredictions,
     teamDeskParams: latestSyncedTeamDeskParams,
     deskDirectives: latestSyncedDeskDirectives,
     slRiskDirectives: latestSyncedSlRiskDirectives,
@@ -20779,8 +24679,20 @@ app.post('/api/ledger/reset-pnl-keep-learning', (_req: Request, res: Response) =
 });
 
 app.post('/api/auditor/team-telemetry', (req: Request, res: Response) => {
+  const nowTelemetryMs = Date.now();
   const rawTrades = Array.isArray(req.body?.trades) ? req.body.trades : [];
-  const resolved = resolveActiveAuditorRules();
+  if (rawTrades.length > 0) {
+    const hist5dRes = ingestTradesIntoFiveDayHistory(rawTrades, nowTelemetryMs);
+    if (hist5dRes.changed) {
+      synthesizePreSessionBiasPredictions({
+        nowMs: nowTelemetryMs,
+        reason: 'HISTORY_UPDATE',
+        forceRefresh: false,
+      });
+      savePersistedAuditorSharedState();
+    }
+  }
+  const resolved = resolveActiveAuditorRules(nowTelemetryMs);
   const teamTelemetry = buildCombinedTeamTelemetry(rawTrades);
   return res.json({
     success: true,
@@ -20879,6 +24791,11 @@ app.post('/api/auditor/validate-pending', (req: Request, res: Response) => {
         partialTpTargetDistUsd: 0,
         reanchorCountCycle: 0,
         lastReanchorReason: '',
+        earlyWarningTightened: false,
+        earlyWarningReason: '',
+        reverseTrailingActive: DEFAULT_REVERSE_TRAILING_ACTIVE,
+        reverseTrailingAdxGate: REVERSE_TRIGGERS_ADX_GATE,
+        reverseTrailToken: null,
       },
       meetingSession: null,
       lastProactiveScoutOcoAt: 0,
@@ -20892,6 +24809,17 @@ app.post('/api/auditor/validate-pending', (req: Request, res: Response) => {
       recentSlOutcomes: [],
       lastSlPatternAutoAuditAt: 0,
       lastSlPatternSignature: '',
+      lastKnownAllPositions: [],
+      lastKnownPendingOrders: [],
+      lastCrossTeamNettingLogSig: '',
+      lastMeja3ParamLogPosId: '',
+      lastReversalAlertOverrideLogSig: '',
+      lastFlipSniperLogSig: '',
+      reverseTrailingActive: DEFAULT_REVERSE_TRAILING_ACTIVE,
+      reverseTrailToken: null,
+      reverseTrailingPendingOrders: {},
+      reverseTriggeredPosIds: {},
+      lastM1M5SensorLogByPosId: {},
     };
 
   if (req.body?.activePendingConfig && typeof req.body.activePendingConfig === 'object') {
@@ -20968,6 +24896,16 @@ const handleAuditorTestRequest = async (req: Request, res: Response) => {
         message: 'GEMINI_API_KEY belum terpasang di Settings > Secrets AI Studio pada server.',
       });
     }
+    const cbGate = geminiCircuitBreaker.canExecute();
+    if (!cbGate.allowed) {
+      const retrySec = Math.max(1, Math.ceil(cbGate.snapshot.retryAfterMs / 1000));
+      return res.status(503).json({
+        success: false,
+        aiBrainOffline: true,
+        circuitBreaker: cbGate.snapshot,
+        message: `AI Brain Offline — Safe Mode (NO NEW ENTRY): Gemini Circuit Breaker OPEN (${cbGate.snapshot.failuresInWindow}/${cbGate.snapshot.failureThreshold} gagal dalam 60d). Coba lagi dalam ~${retrySec} detik.`,
+      });
+    }
     const rawModel = req.body?.model ?? req.query?.model;
     const requestedModel = sanitizeServerAuditorModel(rawModel);
     const startedAt = Date.now();
@@ -21033,6 +24971,7 @@ const handleAuditorTestRequest = async (req: Request, res: Response) => {
       response = await runGeneratePing(fallbackModel, remainingMs);
     }
 
+    const cbRecovered = geminiCircuitBreaker.recordSuccess();
     const reply = String(response.text || '').trim();
     const latencyMs = Date.now() - startedAt;
     return res.json({
@@ -21041,10 +24980,20 @@ const handleAuditorTestRequest = async (req: Request, res: Response) => {
       requestedModel,
       fallbackUsed: usedModel !== requestedModel,
       latencyMs,
+      circuitBreaker: cbRecovered,
       reply: reply || 'KONEKSI OK',
     });
   } catch (err: any) {
     const rawMsg = String(err?.message || err || 'Gagal menguji koneksi Gemini API.');
+    const cbFail = geminiCircuitBreaker.recordFailure(rawMsg);
+    if (cbFail.trippedNow) {
+      console.error('[GEMINI CIRCUIT BREAKER] OPEN — AI Brain Offline (Safe Mode: NO NEW ENTRY):', rawMsg);
+      void criticalAlertDispatcher.notify(
+        'gemini_circuit_open',
+        'AI Brain Offline — Safe Mode (NO NEW ENTRY)',
+        `Gemini API gagal ${cbFail.snapshot.failuresInWindow}x dalam 60 detik. Entry baru OCO & ICT otomatis di-VETO oleh Meja 7 sampai Gemini pulih. Error terakhir: ${rawMsg.slice(0, 180)}`
+      );
+    }
     const status = Number(err?.status || err?.code || 0);
     const isAuthErr =
       status === 400 ||
@@ -21079,6 +25028,8 @@ const handleAuditorTestRequest = async (req: Request, res: Response) => {
 
     return res.status(httpStatus).json({
       success: false,
+      aiBrainOffline: cbFail.snapshot.state === 'OPEN',
+      circuitBreaker: cbFail.snapshot,
       message: cleanMessage,
     });
   }
@@ -21358,8 +25309,19 @@ app.post('/api/auditor/evaluate', async (req: Request, res: Response) => {
       });
     }
 
+    const evalCbGate = geminiCircuitBreaker.canExecute();
+    if (!evalCbGate.allowed) {
+      const retrySec = Math.max(1, Math.ceil(evalCbGate.snapshot.retryAfterMs / 1000));
+      return res.status(503).json({
+        success: false,
+        aiBrainOffline: true,
+        circuitBreaker: evalCbGate.snapshot,
+        message: `AI Brain Offline — Safe Mode (NO NEW ENTRY): Gemini Circuit Breaker OPEN (${evalCbGate.snapshot.failuresInWindow}/${evalCbGate.snapshot.failureThreshold} gagal dalam 60d). Audit Gemini dijeda sementara (~${retrySec}d); entry baru otomatis ditahan Meja 7.`,
+      });
+    }
+
     const model = sanitizeServerAuditorModel(req.body?.model);
-    latestSyncedAuditorModel = model;
+    runtimeStateStore.setLatestSyncedAuditorModel(model);
     const accountId = String(req.body?.accountId || '').trim();
     const prevParams = sanitizeServerAllSessionParams(req.body?.currentParams ?? latestSyncedSessionParams);
     const prevOrderModes = sanitizeServerAllSessionOrderModes(
@@ -21370,6 +25332,10 @@ app.post('/api/auditor/evaluate', async (req: Request, res: Response) => {
     );
     const prevBiasMandates = sanitizeServerAllSessionBiasMandates(
       req.body?.sessionBiasMandates ?? latestSyncedBiasMandates
+    );
+    const prevBiasPredictions = sanitizeServerAllSessionBiasPredictions(
+      req.body?.sessionBiasPredictions ?? latestSyncedBiasPredictions,
+      latestSyncedBiasPredictions
     );
     const prevTeamDeskParams = sanitizeServerTeamDeskParams(
       req.body?.teamDeskParams ?? latestSyncedTeamDeskParams,
@@ -21438,6 +25404,9 @@ app.post('/api/auditor/evaluate', async (req: Request, res: Response) => {
     const computedCrossDesk = computeCrossDeskLearningProfile(rawTrades);
     if (computedCrossDesk) {
       latestCrossDeskLearning = computedCrossDesk;
+    }
+    if (rawTrades.length > 0) {
+      ingestTradesIntoFiveDayHistory(rawTrades);
     }
     const teamTelemetry = buildCombinedTeamTelemetry(rawTrades);
     const totalEval5 = Math.max(1, forensics.winCount + forensics.beCount + forensics.lossCount);
@@ -21559,11 +25528,12 @@ app.post('/api/auditor/evaluate', async (req: Request, res: Response) => {
       analisaFlipDownTopM1keH4: freshLiveSnapshot.downTopFlip,
       sintesisTajamAiIndicator6Pilar: freshLiveSnapshot.sharpBrief,
       kombinasiBiasMakroMikroAktif: freshLiveSnapshot.topDown?.macroMicroBias ?? null,
-      persetujuanEntryDualTimRealtime: latestDualTeamEntryApproval,
+      persetujuanEntryDualTimRealtime: runtimeStateStore.getLatestDualTeamApproval(),
       statusMomentumExhaustionTimICT: getLatestRingSquadSnapshot()?.momentumExhaustion ?? null,
       intelBeritaForexFactoryMeja6: (() => {
         const newsSnap = getLiveMeja6NewsIntelSnapshot();
         const steer = resolveActiveNewsOcoSteering();
+        const perSessionCatalysts = buildNewsCatalystSummaryBySession(newsSnap, Date.now());
         return {
           totalBeritaMediumHighCnyGbpUsd: newsSnap.counts.total,
           imminentCount: newsSnap.counts.imminent,
@@ -21580,6 +25550,7 @@ app.post('/api/auditor/evaluate', async (req: Request, res: Response) => {
                 advisoryHeadline: newsSnap.aiAnalysis.ocoAdvice.advisoryHeadline,
               }
             : null,
+          jadwalBeritaPerSesiMeja6: perSessionCatalysts,
           jadwalTerdekat: newsSnap.events
             .filter((e) => e.minutesUntilRelease >= -45)
             .slice(0, 4)
@@ -21658,6 +25629,8 @@ app.post('/api/auditor/evaluate', async (req: Request, res: Response) => {
           }
         : null,
       mandatBiasSaatIni: prevBiasMandates[currSess],
+      mandatBiasSemuaSesi: prevBiasMandates,
+      prediksiBiasPraSesiSaatIni: prevBiasPredictions,
       filterBiasSesiOtomatisDST: freshLiveSnapshot.sessionBiasFilter,
       biasEfektif: `${freshLiveSnapshot.effectiveBias} (${freshLiveSnapshot.biasAlignmentStatus})`,
       bracketOcoAktif: freshLiveSnapshot.ocoBracketPairLabel,
@@ -21785,6 +25758,27 @@ app.post('/api/auditor/evaluate', async (req: Request, res: Response) => {
           Asia: { type: Type.STRING, enum: ['AUTO_6TF', 'BULLISH_ONLY', 'BEARISH_ONLY', 'HOLD'] },
           London: { type: Type.STRING, enum: ['AUTO_6TF', 'BULLISH_ONLY', 'BEARISH_ONLY', 'HOLD'] },
           NewYork: { type: Type.STRING, enum: ['AUTO_6TF', 'BULLISH_ONLY', 'BEARISH_ONLY', 'HOLD'] },
+        },
+        required: ['Asia', 'London', 'NewYork'],
+      };
+
+      const biasPredictionEntrySchema = {
+        type: Type.OBJECT,
+        properties: {
+          basisSummary: { type: Type.STRING },
+          rationale: { type: Type.STRING },
+          catalystLabel: { type: Type.STRING },
+          confidence: { type: Type.INTEGER },
+        },
+        required: ['basisSummary', 'rationale', 'catalystLabel', 'confidence'],
+      };
+
+      const biasPredictionsSchema = {
+        type: Type.OBJECT,
+        properties: {
+          Asia: biasPredictionEntrySchema,
+          London: biasPredictionEntrySchema,
+          NewYork: biasPredictionEntrySchema,
         },
         required: ['Asia', 'London', 'NewYork'],
       };
@@ -21945,14 +25939,14 @@ app.post('/api/auditor/evaluate', async (req: Request, res: Response) => {
         '- **Sinergi Top-Down (OCO) & Down-Top M1–M15 (FLIP) + Active FLIP Switch**: Meja 1 OCO memakai Top-Down ADX (H4→M1), sedangkan Meja 4 FLIP & Scout adalah **MESIN DOWN-TOP ADX (M1→M5→M15→M30→H1→H4)** + **CHoCH/BOS MSS, Liquidity Sweep, atau Exhaustion Pullback** (`analisaFlipDownTopM1keH4`) yang mengevaluasi arah momentum M1–M15 secara murni (baik `BULLISH` maupun `BEARISH`, TANPA penguncian wajib lawan tren aktif). Meja 4 selalu melapor ke Meja 7 (AI Indikator) untuk validasi resmi sebelum meneruskan perintah ke Meja 1 OCO (termasuk mengeksekusi Active FLIP Switch bila sinyal valid berlawanan dengan posisi aktif di Meja 2/3).',
         '- **Ruang Rapat Brainstorming 30 Detik Pasca SL BE / SL-**: Gunakan masukan 6 Agent di `notulenRapat30DetikTerakhir` untuk menghasilkan perintah baru yang lebih akurat untuk Meja 1–6 (tidak ada lagi hukuman push-up).',
         '- **Pemahaman Market Structure Multi-TF (Berbasis ADX & DMS + OHLC)**: Perhatikan `marketStructureMultiTF` (H1 & M15 sebagai peta struktur/zona utama; M5 & M1 untuk eksekusi). Kamu memahami rangkaian pivot `HH`/`HL`/`LH`/`LL` (`HH_HL` uptrend vs `LH_LL` downtrend), Protected `HL`/`LH`, `BOS`/`CHoCH` yang tervalidasi ADX & DI_Diff, serta zona `RBS`/`SBR` (role-reversal), `RBR`/`DBD` (base lanjutan), dan `DBR`/`RBD` (base pembalikan) beserta status `FRESH`/`TESTED`. Jika harga menabrak zona lawan (`opposingZoneBlocking: true` / `COUNTER_ZONE_WARNING`), JANGAN memaksakan boost lot `A+` atau ubah `meja1Oco.structureAnchorPriority` ke `CONFLUENCE_ONLY` / aktifkan `requireStructureConfluence: true` agar Meja 1 tidak entry menabrak dinding SBR/DBD/RBS/RBR!',
-        `- **LARANGAN MUTLAK PREDIKSI BIAS SEBELUM SESI DIMULAI + SINERGI PENUH ADX & DI_Diff 6-TF UNTUK TIM OCO & TIM ICT**: Perhatikan \`jamSesiGlobalDST\` dan \`filterBiasSesiOtomatisDST\` (sesi aktif saat ini adalah \`${currSess}\`). Kamu **DILARANG KERAS** memprediksi atau menetapkan bias (\`BULLISH_ONLY\`, \`BEARISH_ONLY\`, atau \`HOLD\`) untuk sesi yang BELUM DIMULAI atau TIDAK SEDANG AKTIF! Untuk dua sesi non-aktif selain \`${currSess}\`, WAJIB isi \`sessionBiasMandates\` dengan \`"AUTO_6TF"\`. Hanya sesi aktif \`${currSess}\` yang boleh diberi mandat bias berdasarkan data pasar LIVE saat ini. NAMUN, kamu TETAP BERWENANG PENUH menyesuaikan parameter ADX (\`adxH4..adxM1\`) dan DI_Diff (\`diffH4..diffM1\`), \`minScore\`, \`atrMult\`, \`sessionOrderModes\`, dan \`sessionAdxOperators\` untuk seluruh 6 TF di ke-3 sesi; seluruh perubahan ADX & DI_Diff 6-TF ini disinergikan serentak ke **TIM OCO (Meja 1–6) DAN TIM ICT (ICT-DMS Ring Squad 6 Agen)**!`,
+        `- **PREDIKSI BIAS PRA-SESI BERBASIS SESI SEBELUMNYA & BERITA FOREX FACTORY + SINERGI PENUH ADX & DI_Diff 6-TF UNTUK TIM OCO & TIM ICT**: Perhatikan \`jamSesiGlobalDST\`, \`filterBiasSesiOtomatisDST\`, \`marketStructureMultiTF\`, \`laporanLevelPsikologisEksternalMeja6\`, serta \`intelBeritaForexFactoryMeja6.jadwalBeritaPerSesiMeja6\` (sesi aktif saat ini adalah \`${currSess}\`). Untuk sesi aktif \`${currSess}\`, tetapkan \`sessionBiasMandates.${currSess}\` berdasarkan data LIVE saat ini. Untuk dua sesi berikutnya yang belum aktif, KAMU WAJIB MEMPREDIKSI bias pra-sesi di \`sessionBiasMandates\` (\`BULLISH_ONLY\`, \`BEARISH_ONLY\`, atau \`AUTO_6TF\` jika masih transisi/konflik) serta menuliskan ringkasan dasarnya di \`sessionBiasPredictions\` (\`basisSummary\` maks 45 char seperti "Sesi London + News USD", \`rationale\` maks 180 char, \`catalystLabel\`, dan \`confidence\` 50–95) berdasarkan: (a) carryover struktur H4/H1, hasil Win/Loss sesi sebelumnya, dan sapuan likuiditas/exhaustion; serta (b) katalis berita Medium/High Impact USD/GBP/CNY pada jendela sesi tersebut. Prediksi pra-sesi otomatis dievaluasi ulang oleh Anti-Deadlock saat sesi resmi dibuka. Tetap selaraskan parameter ADX (\`adxH4..adxM1\`) dan DI_Diff (\`diffH4..diffM1\`), \`minScore\`, \`atrMult\`, \`sessionOrderModes\`, dan \`sessionAdxOperators\` untuk seluruh 6 TF di ke-3 sesi secara serentak ke **TIM OCO (Meja 1–6) DAN TIM ICT (ICT-DMS Ring Squad 6 Agen)**!`,
         '- **Audit Lot Scale x3 Berbasis BASE MODAL MANUAL vs Saldo Live Exness + AI Boost Setup A+ (≤2.0x)**: Base modal utama SELALU terkunci ke input manual pengguna (`baseModalManualIdr`, BUKAN dari saldo Exness). Setiap kali Saldo Live Exness mencapai kelipatan 3x Base Modal Manual (`scaleX3StepUnitIdr = 3 x baseModalManualIdr`), lot dasar otomatis naik `+0.01 lot` (`0.01 + floor(saldoExnessLive / (3 * baseModalManual)) * 0.01`). Kamu wajib memeriksa `compoundingPlanAktif` dan mengarahkan Meja 5 lewat `aPlusLotMultiplier` [1.00..2.00], `setupQualityMinScore` [75..92], dan `adaptiveLotAuthority` (`AUTO_COMPOUND` | `CONSERVATIVE` | `BOOST_A_PLUS`). Saat Setup A+ sangat bersih (skor 6-TF tinggi, struktur `HH_HL`/`LH_LL` + zona `FRESH` konfluensi kuat, bebas sweep lawan, ADX & DI_Diff kuat), berikan boost hingga 2.0x di atas lot dasar Scale x3; saat pasar rawan/berisiko atau menabrak zona lawan, turunkan ke `CONSERVATIVE` atau 1.0x.',
         '- **Anti Terburu-buru BE & Trailing SL+ (Wewenang Meja 2 & Meja 3)**: JANGAN terburu-buru memindah SL ke BE atau Trailing SL+ sehingga posisi bagus sering terkena BE dini! Kamu punya wewenang mengatur durasi minimum tahan posisi `minBeHoldSec` [30..300] detik, ambang kekuatan `beHoldMinAdx` [18..35], `beHoldMinDiDiff` [2.0..8.0], serta mode wewenang `beTrailAuthorityMode` (`PATIENT_HOLD` untuk tahan sabar saat ADX+DI_Diff masih kuat searah, `BALANCED`, atau `PROTECT_FAST` saat choppy/rawan reversal).',
         '',
         '### ARSITEKTUR 6 MEJA TIM TRADING & BATAS AMAN PARAMETER (`teamDeskParams`):',
-        '- **Meja 1 (OCO Presisi Market Structure Zone-First & Swing Snap)**: Memasang `BUY_LIMIT+BUY_STOP` saat BULLISH atau `SELL_LIMIT+SELL_STOP` saat BEARISH dengan jangkar zona `RBS`/`RBR`/`DBR`/`SBR`/`DBD`/`RBD` & `HH`/`HL`/`LH`/`LL` + Full OCO Netting. Parameter: `limitLegMult` [0.60..1.50], `stopLegMult` [0.60..1.50], `swingSnapEnabled` (bool), `wickBufferUsd` [0.15..0.80], `reanchorThresholdUsd` [0.40..1.50], `structureAnchorPriority` (`ZONE_FIRST` | `SWING_FIRST` | `CONFLUENCE_ONLY`), `structureZoneBufferUsd` [0.10..0.60], `requireStructureConfluence` (bool).',
+        '- **Meja 1 (OCO Presisi Market Structure Zone-First & Swing Snap)**: Memasang `BUY_LIMIT+BUY_STOP` saat BULLISH atau `SELL_LIMIT+SELL_STOP` saat BEARISH dengan jangkar zona `RBS`/`RBR`/`DBR`/`SBR`/`DBD`/`RBD` & `HH`/`HL`/`LH`/`LL` + Full OCO Netting. Parameter: `limitLegMult` [0.60..1.50], `stopLegMult` [0.60..1.50], `swingSnapEnabled` (bool), `wickBufferUsd` [0.15..0.80], `reanchorThresholdUsd` [1.50..3.00], `structureAnchorPriority` (`ZONE_FIRST` | `SWING_FIRST` | `CONFLUENCE_ONLY`), `structureZoneBufferUsd` [0.10..0.60], `requireStructureConfluence` (bool).',
         '- **Meja 2 (BUY Profit Maximizer)** & **Meja 3 (SELL Profit Maximizer) — Kalibrasi Adaptif SL-, SL BE, & SL+ Berbasis Data Profit vs Loss**: Kamu WAJIB menganalisa `analisaForensikSlProfitVsLoss` (terpisah untuk sisi BUY & SELL: avgWinPnlIdr vs avgLossPnlIdr, profitToLossRatio, slMinusAvgDistUsd, bePrematureRatePct, avgRunnerCapturePct, diagnosis). Sesuaikan aturan dalam **koridor aman terukur** dan terbitkan perintah eksplisit di `slRiskDirectives.meja2Buy` & `slRiskDirectives.meja3Sell` (langsung berlaku ke posisi berjalan dengan one-way ratchet & posisi baru!): `slScaleMult` [0.70..1.40] (SL- efektif $2.50..$9.00/oz), `cutLossDelaySec` [90..300], `beTriggerAtrMult` [0.30..0.90] (pengali ATR M1 pemicu Smart BE), `beLockBufferUsd` [0.00..0.80], `stepTrailUsd` [0.80..3.00], `trailLockFactor` [0.25..0.65] (rasio kunci profit saat step trailing SL+), `cautionMode` (`NORMAL` | `DEFENSIVE` | `PAUSE_SIDE`), `partialTpEnabled` (bool), `partialTpRMult` [0.80..2.00], `dynamicAdxTrailEnabled` (bool), `expansionTrailMult` [1.10..2.00], `exhaustionTrailMult` [0.35..0.80], `minBeHoldSec` [30..300], `beHoldMinAdx` [18..35], `beHoldMinDiDiff` [2.0..8.0], `beTrailAuthorityMode` (`PATIENT_HOLD` | `BALANCED` | `PROTECT_FAST`). Panduan forensik: jika `SL_MINUS_TOO_WIDE` -> turunkan `slScaleMult` & percepat `cutLossDelaySec`; jika `SL_MINUS_TOO_TIGHT` -> naikkan `slScaleMult` secukupnya; jika `BE_TOO_EARLY` -> naikkan `beTriggerAtrMult` & `minBeHoldSec` (`PATIENT_HOLD`); jika `SL_PLUS_LEAKING_PROFIT` -> perkecil `stepTrailUsd` / naikkan `trailLockFactor` atau perketat `exhaustionTrailMult`; jika `SL_PLUS_TOO_TIGHT` -> lebarkan `stepTrailUsd` / `expansionTrailMult` & turunkan `trailLockFactor`.',
-        '- **Meja 4 (Down-Top M1–M15 FLIP & Active FLIP Switch)**: Mengevaluasi momentum Down-Top M1→H4 + CHoCH/BOS MSS, Liquidity Sweep, atau Exhaustion Pullback secara murni dan melapor ke Meja 7 (AI Indikator) untuk otorisasi Meja 1 OCO (termasuk Active FLIP Switch saat berlawanan dengan posisi aktif Meja 2/3). Parameter: `flipEnabled` (true/false), `minReversalScore` [55..62], `flipSlScaleMult` [0.80..1.25], `maxConsecutiveFlips` [1..3].',
+        '- **Meja 4 (Down-Top M1–M15 FLIP Mode Sniper & Active FLIP Switch)**: Mengevaluasi momentum Down-Top M1→H4 + CHoCH/BOS MSS atau Liquidity Sweep secara ketat (Mode Sniper: saat melawan tren aktif wajib Score ≥82, Exhaustion ≥65, dan struktur kuat CHoCH/MSS atau Sweep; penalti lawan tren MN +30 pts) dan melapor ke Meja 7 (AI Indikator) untuk otorisasi Meja 1 OCO. Parameter: `flipEnabled` (true), `minReversalScore` [55..62] (default 60), `flipSlScaleMult` [0.80..1.25], `maxConsecutiveFlips` [1..3].',
         '- **Meja 5 (Bridge, Risk & Scale x3 Base Manual Guard)**: Mengawal volatilitas, eksekusi broker, Lot Scale x3 Utuh dari Base Modal Manual (0.01 + floor(SaldoExness / (BaseManual*3))*0.01 — lot dasar Scale x3 selalu utuh 1.00x) & AI Boost Setup A+ (tanpa Spread Guard karena spread broker tetap). Parameter: `lotRiskMultiplier` (pertahankan 1.00 agar Scale x3 utuh), `volatilityGuardAtrMax` (0 = nonaktif, atau [6.0..20.0]), `aPlusLotMultiplier` [1.00..2.00], `setupQualityMinScore` [75..92], `adaptiveLotAuthority` (`AUTO_COMPOUND` | `CONSERVATIVE` | `BOOST_A_PLUS`).',
         '- **Meja 6 (Jurnal, Forex Factory News & Cleaner)**: Menarik berita Medium & High Impact (CNY, GBP, USD) dari Forex Factory tiap 15 menit lalu melaporkannya ke AI Indicator untuk prediksi XAU/USD & steering otomatis Meja 1 OCO (`intelBeritaForexFactoryMeja6`), serta mengatur kadaluarsa pending, pre-fill cancel saat bias/6-TF rusak, & jeda re-analisa. Jika ada berita High Impact USD/GBP/CNY dekat (`imminentCount > 0`), selaraskan jarak OCO & `volatilityGuardAtrMax` agar tidak tertabrak whipsaw! Parameter: `pendingExpiryMinutes` [3..10], `reanalyzeDelaySec` [30..120], `preFillCancelStrictness` (`STANDARD` | `STRICT` | `RELAXED`).',
         '',
@@ -22043,7 +26037,7 @@ app.post('/api/auditor/evaluate', async (req: Request, res: Response) => {
         '4) Isi `ocoMessage` & `flipMessage` (maks 64 char) ringkas untuk balon dialog Meja 1 & Meja 4.',
         '5) Isi `lessonsToAdd` (0..3 pelajaran baru/berulang paling penting dari kesalahan Meja 1–6 yang spesifik, jangan duplikat pelajaran yang sudah ada persis sama) dan `lessonsToUpdate` (status terbaru untuk ID pelajaran di Playbook aktif yang sudah diuji ulang).',
         '6) ATURAN ANTI-DEADLOCK WAJIB: JANGAN mengunci `sessionBiasMandates` menjadi satu arah mutlak (`BULLISH_ONLY` atau `BEARISH_ONLY`) apabila arah tersebut sedang terblokir oleh `COUNTER_ZONE_WARNING` (`opposingZoneBlocking=true`) atau `BSL/SSL Sweep` berlawanan arah. Gunakan `AUTO_6TF` (mode selektif) agar robot tidak mengalami deadlock berkepanjangan!',
-        `7) Rentang 6-TF (sinergi Tim OCO & Tim ICT): adxH4..adxM1 [0..100 bebas], diffH4..diffM1 [0.5..8.0 max ±0.5], minScore [40..100 max ±10], atrMult [0.8..2.0 max ±0.1]. ATURAN BIAS SESI: Hanya sessionBiasMandates.${currSess} yang boleh diisi BULLISH_ONLY/BEARISH_ONLY/HOLD/AUTO_6TF; dua sesi lain WAJIB "AUTO_6TF" (dilarang memprediksi bias sebelum sesi dimulai).`,
+        `7) Rentang 6-TF (sinergi Tim OCO & Tim ICT): adxH4..adxM1 [0..100 bebas], diffH4..diffM1 [0.5..8.0 max ±0.5], minScore [40..100 max ±10], atrMult [0.8..2.0 max ±0.1]. ATURAN BIAS SESI & PREDIKSI PRA-SESI: Isi \`sessionBiasMandates\` dan \`sessionBiasPredictions\` untuk KE-3 SESI (Asia, London, NewYork). Sesi aktif \`${currSess}\` mengikuti kondisi live; dua sesi lain berisi prediksi pra-sesi berbasis carryover sesi sebelumnya + jadwal berita Forex Factory (gunakan \`AUTO_6TF\` jika masih transisi/konflik, atau \`BULLISH_ONLY\`/\`BEARISH_ONLY\` jika carryover & katalis berita searah).`,
         '8) ATURAN TUNING BERTAHAP & SPESIFIK ARAH/SESI LEMAH (DILARANG MENGUNCI TOTAL SESI): Lakukan penyesuaian parameter secara bertahap dan terarah hanya pada sisi (BUY atau SELL) atau sesi yang terbukti lemah (mis. ubah sisi lemah ke DEFENSIVE atau sesuaikan SL/BE/Diff secara inkremental). JANGAN mengunci total seluruh sesi (hindari HOLD sesi penuh atau PAUSE_SIDE pada kedua sisi sekaligus) kecuali terjadi >=4 dari 5 trade LOSS berat berturut-turut.',
         '9) ANALISA ANTI-BUMERANG LEVEL PSIKOLOGIS EKSTERNAL MEJA 6 (`laporanLevelPsikologisEksternalMeja6`): Evaluasi level psikologis eksternal segar dari Meja 6 bersama ADX/DMS (6-TF & M15), Market Structure (BOS/CHoCH/Supply/Demand), dan ATR sesi. JANGAN pernah menjadikan level psikologis eksternal sebagai VETO mutlak yang mematikan entry saat momentum kuat: (a) Jika harga mendekati level psikologis namun ADX/DMS kuat & searah struktur (`MOMENTUM_ALLOW_CAUTION`), tetap izinkan evaluasi entry dengan catatan kewaspadaan jarak/target; (b) Jika harga menembus & bertahan melewati level psikologis (`BREAKOUT_CONFIRMATION_SUPPORT` / `BREAK_ABOVE_CONFIRMED` / `BREAK_BELOW_CONFIRMED`), perlakukan sebagai konfirmasi/pijakan kelanjutan tren, BUKAN penghalang; (c) Jika terjadi penolakan kuat/sweep di level psikologis (`REJECTION_SWEEP_RISK` / `REJECTION_SWEEP_ACTIVE`), masukkan sebagai kewaspadaan risiko reversal tanpa melanggar aturan Anti-Deadlock (15m auto-downgrade ke `AUTO_6TF` & Auto-Decay 25%/15m); (d) Jika `sourceStatus === "NO_FRESH_EXTERNAL_INTEL"`, JANGAN memakai level basi/asumsi eksternal — jadikan harga & struktur live sebagai acuan aman. Tetap hormati wewenang VETO AI Indicator, aturan ATR/$0.22 fixed spread Meja 5, SL dinamis RR 1:2 Tim ICT, serta isolasi ICT-DMS Ring Squad!',
         '10) ATURAN BIAS DATA AKTIF (MAKRO KONTEKS + MIKRO TIMING) & INDEPENDENSI PENUH TIM OCO ↔ TIM ICT (`kombinasiBiasMakroMikroAktif` & `persetujuanEntryDualTimRealtime`): (a) Bentuk bias langsung dari data ADX/DMS dan struktur harga yang SUDAH TERBENTUK saat ini — DILARANG KERAS menginstruksikan menunggu penutupan candle H4 selama 4 jam atau menahan eksekusi dengan alasan "menunggu sesi" saat sesi berjalan aktif dan struktur Mikro (M30/M15/M5/M1) sudah terbentuk; (b) Perlakukan Bias Makro (H4/H1) sebagai konteks arah & kewaspadaan saja (bila ADX H4/H1 rendah namun Mikro M30–M1 kuat, izinkan entry!); saat Makro dan Mikro berseberangan arah (`COUNTER_SELECTIVE`), terapkan sikap selektif (wajib struktur bersih/pullback & skor lebih ketat) tanpa memblokir mati setup valid; (c) Pertahankan independensi penuh antara **Tim OCO** (scalping 6-TF / `AUTO_6TF`) dan **Tim ICT** (ICT-DMS Ring Squad M15 + guard `MOMENTUM_EXHAUSTED`): jangan pernah membiarkan guard atau kunci satu tim mengunci tim lain, dan jaga agar persetujuan entry real-time Meja 7 untuk Tim OCO dan Tim ICT selalu selaras tanpa mengubah aturan SL+ / manajemen posisi aktif.',
@@ -22070,6 +26064,7 @@ app.post('/api/auditor/evaluate', async (req: Request, res: Response) => {
               London: sessionParamSchema,
               NewYork: sessionParamSchema,
               sessionBiasMandates: biasMandateSchema,
+              sessionBiasPredictions: biasPredictionsSchema,
               sessionOrderModes: orderModeSchema,
               sessionAdxOperators: adxOperatorSchema,
               teamDeskParams: teamDeskParamsSchema,
@@ -22118,6 +26113,7 @@ app.post('/api/auditor/evaluate', async (req: Request, res: Response) => {
               'London',
               'NewYork',
               'sessionBiasMandates',
+              'sessionBiasPredictions',
               'sessionOrderModes',
               'sessionAdxOperators',
               'teamDeskParams',
@@ -22203,11 +26199,15 @@ app.post('/api/auditor/evaluate', async (req: Request, res: Response) => {
 
     const rawText = String(response.text || '').trim();
     if (!rawText) {
+      const emptyCb = geminiCircuitBreaker.recordFailure('Empty response from Gemini API');
       return res.status(502).json({
         success: false,
+        aiBrainOffline: emptyCb.snapshot.state === 'OPEN',
+        circuitBreaker: emptyCb.snapshot,
         message: 'Gemini API mengembalikan respons kosong.',
       });
     }
+    geminiCircuitBreaker.recordSuccess();
 
     let parsed: any = null;
     try {
@@ -22272,20 +26272,86 @@ app.post('/api/auditor/evaluate', async (req: Request, res: Response) => {
     // Guardrail AI Auditor Meja 7: tuning bertahap & spesifik pada arah/sesi lemah tanpa mengunci total seluruh sesi
     const severeSessionFailure = forensics.lossCount >= 4 && forensics.winCount === 0;
     const nextBiasMandates: AllSessionBiasMandates = { ...rawNextBiasMandates };
-    if (!severeSessionFailure && nextBiasMandates[currSess] === 'HOLD') {
-      nextBiasMandates[currSess] = 'AUTO_6TF';
-    }
+    (['Asia', 'London', 'NewYork'] as TradingSessionKey[]).forEach((sessKey) => {
+      if (!severeSessionFailure && nextBiasMandates[sessKey] === 'HOLD') {
+        nextBiasMandates[sessKey] = 'AUTO_6TF';
+      }
+      if (sessKey !== currSess && nextBiasMandates[sessKey] === 'HOLD') {
+        nextBiasMandates[sessKey] = 'AUTO_6TF';
+      }
+    });
     let preLockMandatePreventedNote = '';
+    let activeSessionBlockedByAntiDeadlock = false;
     if (nextBiasMandates[currSess] === 'BULLISH_ONLY' || nextBiasMandates[currSess] === 'BEARISH_ONLY') {
       const preLockBlock = detectOneWayMandateBlock(nextBiasMandates[currSess], freshLiveSnapshot);
       if (preLockBlock.hardStructureOrSweepBlocked) {
         const blockedMandate = nextBiasMandates[currSess];
         nextBiasMandates[currSess] = 'AUTO_6TF';
+        activeSessionBlockedByAntiDeadlock = true;
         preLockMandatePreventedNote = ` [Anti-Deadlock: ${blockedMandate} dicegah karena ${preLockBlock.reason} → diturunkan ke AUTO_6TF]`;
         antiDeadlockRuntime.lastDowngradedAtIso = issuedIso;
         antiDeadlockRuntime.lastDowngradedFrom = blockedMandate;
         antiDeadlockRuntime.lastDowngradeSummary = `Pre-Lock Dicegah: ${blockedMandate} terhalang ${preLockBlock.reason} → AUTO_6TF`;
       }
+    }
+    const evalNewsBySess = buildNewsCatalystSummaryBySession(getLiveMeja6NewsIntelSnapshot(issuedAt), issuedAt);
+    const rawPredObj =
+      parsed.sessionBiasPredictions && typeof parsed.sessionBiasPredictions === 'object'
+        ? (parsed.sessionBiasPredictions as Record<string, any>)
+        : {};
+    const nextBiasPredictions: AllSessionBiasPredictions = sanitizeServerAllSessionBiasPredictions(
+      {
+        Asia: {
+          ...prevBiasPredictions.Asia,
+          ...(rawPredObj.Asia && typeof rawPredObj.Asia === 'object' ? rawPredObj.Asia : {}),
+          mandate: nextBiasMandates.Asia,
+          source: currSess === 'Asia' && activeSessionBlockedByAntiDeadlock ? 'ANTI_DEADLOCK' : 'AI_AUDITOR',
+          catalystLabel:
+            typeof rawPredObj.Asia?.catalystLabel === 'string' && rawPredObj.Asia.catalystLabel.trim()
+              ? rawPredObj.Asia.catalystLabel.trim()
+              : evalNewsBySess.Asia.topCatalystLabel,
+          isPreSessionPrediction: currSess !== 'Asia',
+          updatedAt: issuedIso,
+        },
+        London: {
+          ...prevBiasPredictions.London,
+          ...(rawPredObj.London && typeof rawPredObj.London === 'object' ? rawPredObj.London : {}),
+          mandate: nextBiasMandates.London,
+          source: currSess === 'London' && activeSessionBlockedByAntiDeadlock ? 'ANTI_DEADLOCK' : 'AI_AUDITOR',
+          catalystLabel:
+            typeof rawPredObj.London?.catalystLabel === 'string' && rawPredObj.London.catalystLabel.trim()
+              ? rawPredObj.London.catalystLabel.trim()
+              : evalNewsBySess.London.topCatalystLabel,
+          isPreSessionPrediction: currSess !== 'London',
+          updatedAt: issuedIso,
+        },
+        NewYork: {
+          ...prevBiasPredictions.NewYork,
+          ...(rawPredObj.NewYork && typeof rawPredObj.NewYork === 'object' ? rawPredObj.NewYork : {}),
+          mandate: nextBiasMandates.NewYork,
+          source: currSess === 'NewYork' && activeSessionBlockedByAntiDeadlock ? 'ANTI_DEADLOCK' : 'AI_AUDITOR',
+          catalystLabel:
+            typeof rawPredObj.NewYork?.catalystLabel === 'string' && rawPredObj.NewYork.catalystLabel.trim()
+              ? rawPredObj.NewYork.catalystLabel.trim()
+              : evalNewsBySess.NewYork.topCatalystLabel,
+          isPreSessionPrediction: currSess !== 'NewYork',
+          updatedAt: issuedIso,
+        },
+      },
+      prevBiasPredictions
+    );
+    if (activeSessionBlockedByAntiDeadlock) {
+      nextBiasPredictions[currSess] = {
+        ...nextBiasPredictions[currSess],
+        mandate: 'AUTO_6TF',
+        source: 'ANTI_DEADLOCK',
+        basisSummary: 'Anti-Deadlock (Zona/Sweep Lawan)',
+        rationale:
+          antiDeadlockRuntime.lastDowngradeSummary ||
+          'Pre-Lock dicegah oleh Anti-Deadlock → AUTO_6TF',
+        isPreSessionPrediction: false,
+        updatedAt: issuedIso,
+      };
     }
     const rawTeamDeskParams: TeamDeskParameters = sanitizeServerTeamDeskParams(
       parsed.teamDeskParams,
@@ -22496,6 +26562,7 @@ app.post('/api/auditor/evaluate', async (req: Request, res: Response) => {
       orderModes: nextOrderModes,
       adxOperators: nextAdxOperators,
       biasMandates: nextBiasMandates,
+      sessionBiasPredictions: nextBiasPredictions,
       mistakeAnalysis,
       learnedRule,
       prevAdjustmentVerdict: forensics.prevAdjustmentVerdict,
@@ -22515,6 +26582,7 @@ app.post('/api/auditor/evaluate', async (req: Request, res: Response) => {
     latestSyncedOrderModes = nextOrderModes;
     latestSyncedAdxOperators = nextAdxOperators;
     latestSyncedBiasMandates = nextBiasMandates;
+    latestSyncedBiasPredictions = nextBiasPredictions;
     latestSyncedTeamDeskParams = nextTeamDeskParams;
     latestSyncedDeskDirectives = nextDeskDirectives;
     latestSyncedSlRiskDirectives = nextSlRiskDirectives;
@@ -22583,6 +26651,7 @@ app.post('/api/auditor/evaluate', async (req: Request, res: Response) => {
       orderModes: nextOrderModes,
       adxOperators: nextAdxOperators,
       biasMandates: nextBiasMandates,
+      sessionBiasPredictions: nextBiasPredictions,
       mistakeAnalysis,
       learnedRule,
       prevAdjustmentVerdict: forensics.prevAdjustmentVerdict,
@@ -22596,6 +26665,8 @@ app.post('/api/auditor/evaluate', async (req: Request, res: Response) => {
       nextAdxOperators,
       previousBiasMandates: prevBiasMandates,
       nextBiasMandates,
+      previousBiasPredictions: prevBiasPredictions,
+      nextBiasPredictions,
       reasoning,
       evaluatedCount: forensics.last5.length,
       auditedAt: issuedIso,
@@ -22604,11 +26675,22 @@ app.post('/api/auditor/evaluate', async (req: Request, res: Response) => {
     });
   } catch (err: any) {
     const rawMsg = String(err?.message || err || 'Gagal memanggil Gemini API untuk audit sesi.');
+    const evalCbFail = geminiCircuitBreaker.recordFailure(rawMsg);
+    if (evalCbFail.trippedNow) {
+      console.error('[GEMINI CIRCUIT BREAKER] OPEN saat audit Meja 7 — AI Brain Offline (Safe Mode: NO NEW ENTRY):', rawMsg);
+      void criticalAlertDispatcher.notify(
+        'gemini_circuit_open',
+        'AI Brain Offline — Safe Mode (NO NEW ENTRY)',
+        `Audit Gemini Meja 7 gagal ${evalCbFail.snapshot.failuresInWindow}x dalam 60 detik. Bot otomatis masuk Fail-Closed Safe Mode (NO NEW ENTRY) untuk Tim OCO & Tim ICT sampai AI pulih. Error: ${rawMsg.slice(0, 180)}`
+      );
+    }
     const friendlyMsg = rawMsg.startsWith('TIMEOUT_')
       ? 'Permintaan Gemini API melebihi batas waktu (30 detik). Coba pilih model Gemini 3.1 Flash Lite.'
       : rawMsg;
     return res.status(502).json({
       success: false,
+      aiBrainOffline: evalCbFail.snapshot.state === 'OPEN',
+      circuitBreaker: evalCbFail.snapshot,
       message: friendlyMsg,
     });
   }
@@ -23362,19 +27444,134 @@ app.post('/api/auditor/what-if-backtest', async (req: Request, res: Response) =>
   }
 });
 
-// 24/5 Uptime Health Endpoint
-app.get('/api/health', (_req: Request, res: Response) => {
+// 24/5 Comprehensive Internal Health Check Endpoint (/health & /api/health)
+function buildInternalHealthReport() {
+  const nowMs = Date.now();
   const wita = getWitaWeekendStatus();
-  res.json({
-    success: true,
-    status: 'OK',
+  const brokerHealth = runtimeStateStore.getBrokerHealthSnapshot(nowMs);
+  const cbSnap = geminiCircuitBreaker.getSnapshot(nowMs);
+  const meja7FailClosed = evaluateMeja7FailClosedState({ circuitBreaker: cbSnap });
+  const tickQueueMetrics = tickCoalescingQueue.getMetrics();
+  const geminiKeyConfigured = Boolean(String(process.env.GEMINI_API_KEY || '').trim());
+
+  let firebaseConfigReady = false;
+  let firebaseProjectId = '';
+  try {
+    const fbCfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(fbCfgPath)) {
+      const fbParsed = JSON.parse(fs.readFileSync(fbCfgPath, 'utf8'));
+      firebaseProjectId = String(fbParsed?.projectId || '');
+      firebaseConfigReady = Boolean(firebaseProjectId && fbParsed?.apiKey);
+    }
+  } catch {
+    firebaseConfigReady = false;
+  }
+
+  let diskPersistenceWritable = false;
+  try {
+    fs.accessSync(process.cwd(), fs.constants.W_OK);
+    diskPersistenceWritable = true;
+  } catch {
+    diskPersistenceWritable = false;
+  }
+
+  const tickStaleWhileMarketOpen =
+    !wita.isWeekend &&
+    brokerHealth.lastTickAtMs > 0 &&
+    brokerHealth.lastTickAgeSec !== null &&
+    brokerHealth.lastTickAgeSec > 180;
+  const recentBrokerFault =
+    brokerHealth.lastBrokerErrorAtMs > 0 &&
+    nowMs - brokerHealth.lastBrokerErrorAtMs < 120_000 &&
+    brokerHealth.lastBrokerErrorAtMs > brokerHealth.lastSuccessfulBrokerSyncAtMs;
+
+  const overallStatus: 'OK' | 'DEGRADED' | 'CRITICAL' =
+    cbSnap.state === 'OPEN' || !diskPersistenceWritable
+      ? 'CRITICAL'
+      : cbSnap.aiBrainStatus === 'DEGRADED' ||
+          tickStaleWhileMarketOpen ||
+          recentBrokerFault ||
+          nowMs < yahooRateLimitedUntil
+        ? 'DEGRADED'
+        : 'OK';
+
+  if (overallStatus === 'CRITICAL' && !wita.isWeekend) {
+    void criticalAlertDispatcher.notify(
+      `health_critical_${cbSnap.state}`,
+      `Health Check CRITICAL (${cbSnap.state === 'OPEN' ? 'AI Brain Offline' : 'Persistence Error'})`,
+      `Status=${overallStatus} · GeminiCB=${cbSnap.state} · LastTickAge=${brokerHealth.lastTickAgeSec ?? 'N/A'}s · DiskWritable=${diskPersistenceWritable}`
+    );
+  } else if (tickStaleWhileMarketOpen) {
+    void criticalAlertDispatcher.notify(
+      'health_stale_tick',
+      'Data Tick Broker Stale (>180 detik)',
+      `Pasar XAU/USD terbuka namun usia tick terakhir ${brokerHealth.lastTickAgeSec}s (akun ${brokerHealth.lastTickAccountId || '-'}). Periksa koneksi Exness bridge.`
+    );
+  }
+
+  return {
+    success: overallStatus !== 'CRITICAL',
+    status: overallStatus,
+    checkedAt: new Date(nowMs).toISOString(),
     uptimeSec: Math.round(process.uptime()),
     marketOpen: !wita.isWeekend,
     witaTimeStr: wita.displayLabel,
-    yahooBackoffActive: Date.now() < yahooRateLimitedUntil,
+    yahooBackoffActive: nowMs < yahooRateLimitedUntil,
     trackedAccounts: accountEngineStates.size,
-  });
-});
+    vetoAuthority: 'MEJA_7_AI_INDICATOR',
+    checks: {
+      broker: {
+        status: recentBrokerFault ? 'DEGRADED' : 'OK',
+        trackedAccounts: accountEngineStates.size,
+        lastTickAt: brokerHealth.lastTickAtMs > 0 ? new Date(brokerHealth.lastTickAtMs).toISOString() : null,
+        lastTickAgeSec: brokerHealth.lastTickAgeSec,
+        lastSuccessfulSyncAgeSec: brokerHealth.lastBrokerSyncAgeSec,
+        totalTicksProcessed: brokerHealth.totalTicksProcessed,
+        lastError: brokerHealth.lastBrokerError || null,
+        lastReconciliation: brokerHealth.lastReconciliation,
+      },
+      persistence: {
+        status: diskPersistenceWritable ? 'OK' : 'CRITICAL',
+        diskWritable: diskPersistenceWritable,
+      },
+      firebase: {
+        status: firebaseConfigReady ? 'OK' : 'UNCONFIGURED',
+        configReady: firebaseConfigReady,
+        projectId: firebaseProjectId || null,
+      },
+      geminiAi: {
+        status:
+          cbSnap.state === 'OPEN'
+            ? 'CRITICAL'
+            : cbSnap.aiBrainStatus === 'DEGRADED'
+              ? 'DEGRADED'
+              : geminiKeyConfigured
+                ? 'OK'
+                : 'UNCONFIGURED',
+        serverKeyConfigured: geminiKeyConfigured,
+        aiBrainStatus: cbSnap.aiBrainStatus,
+        circuitBreaker: cbSnap,
+        meja7FailClosed,
+      },
+      tickEngine: {
+        status: tickStaleWhileMarketOpen ? 'DEGRADED' : 'OK',
+        queueMode: 'PRODUCER_CONSUMER_COALESCING',
+        ...tickQueueMetrics,
+      },
+      alerting: {
+        configured: criticalAlertDispatcher.isConfigured(),
+      },
+    },
+  };
+}
+
+const handleInternalHealthCheck = (_req: Request, res: Response) => {
+  const report = buildInternalHealthReport();
+  res.status(report.status === 'CRITICAL' ? 503 : 200).json(report);
+};
+
+app.get('/health', handleInternalHealthCheck);
+app.get('/api/health', handleInternalHealthCheck);
 
 // Ensure unknown /api/* routes never fall through to Vite HTML fallback
 app.use('/api', (_req: Request, res: Response) => {
@@ -23386,7 +27583,7 @@ app.use('/api', (_req: Request, res: Response) => {
 
 // Global Express JSON error middleware
 app.use((err: any, req: Request, res: Response, next: any) => {
-  if (req.path.startsWith('/api')) {
+  if (req.path.startsWith('/api') || req.path === '/health') {
     return res.status(err?.status || 500).json({
       success: false,
       message: err?.message || 'Terjadi kesalahan internal pada server API.',
@@ -23403,7 +27600,7 @@ process.on('uncaughtException', (err) => {
   console.error('[24/5 GUARD] Uncaught Exception tertangkap aman:', err);
 });
 
-// 24/5 Periodic Memory Hygiene: prune expired backoff & access point caches every 30 minutes
+// 24/5 Periodic Memory Hygiene & Checkpoint Flush: prune expired caches and save atomic checkpoint
 const cachePruneInterval = setInterval(() => {
   const now = Date.now();
   for (const [key, exp] of rateLimitBackoffUntil.entries()) {
@@ -23412,7 +27609,8 @@ const cachePruneInterval = setInterval(() => {
   for (const [key, entry] of accessPointCache.entries()) {
     if (entry.expiresAt <= now) accessPointCache.delete(key);
   }
-}, 30 * 60 * 1000);
+  runtimeStateStore.saveCheckpointSync();
+}, 5 * 60 * 1000);
 cachePruneInterval.unref?.();
 
 async function startServer() {
@@ -23433,7 +27631,7 @@ async function startServer() {
   }
 
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[MECHANICAL OCO ENGINE] Server running on port ${PORT} (24/5 Hardened Mode)`);
+    console.log(`[MECHANICAL OCO ENGINE] Server running on port ${PORT} (24/5 Bulletproof Mode · VETO Tunggal Meja 7)`);
     // 24/5 Meja 6 Forex Factory (CNY/GBP/USD Medium & High) + External Psych Levels -> AI Indicator & AI Auditor 15-minute auto-sync
     const initialNewsWarmup = setTimeout(() => {
       void triggerMeja6NewsSync(false, 'STARTUP').catch((err) => {
@@ -23451,6 +27649,59 @@ async function startServer() {
   });
   httpServer.keepAliveTimeout = 65000;
   httpServer.headersTimeout = 66000;
+
+  registerGracefulShutdown({
+    flushCallbacks: [
+      {
+        label: 'Account Recovery & Runtime Reliability Checkpoint',
+        flush: () => {
+          for (const [accId, st] of accountEngineStates.entries()) {
+            runtimeStateStore.updateAccountRecoverySnapshot({
+              accountId: accId,
+              openPositionIds: Object.keys(st.positionOpenedAt || {}),
+              pendingOrderIds: Object.keys(st.pendingOrderTimestamps || {}),
+              lastOcoPlacedAt: st.lastOcoPlacedAt || 0,
+              consecutiveWins: st.learning?.consecutiveWins ?? 0,
+              consecutiveLosses: st.learning?.consecutiveLosses ?? 0,
+              savedAt: new Date().toISOString(),
+            });
+          }
+          runtimeStateStore.saveCheckpointSync();
+        },
+      },
+      {
+        label: 'AI Auditor Shared State & Active Pending Configs',
+        flush: () => savePersistedAuditorSharedState(),
+      },
+      {
+        label: 'ICT-DMS Ring Squad State',
+        flush: () => flushRingSquadStateNow(),
+      },
+      {
+        label: 'Dual Session Target Guard State',
+        flush: () => flushSessionTargetGuardNow(),
+      },
+    ],
+    closeHttpServer: () =>
+      new Promise<void>((resolve) => {
+        httpServer.close(() => resolve());
+      }),
+  });
 }
 
-startServer();
+export {
+  evaluateFlipDangerVeto,
+  computeDownTopFlipSnapshot,
+  computeDynamicProfitControls,
+  computeHtfContextGuard,
+  computeServerAdaptiveLotAudit,
+  evaluateAiAuditorDualTeamApproval,
+  hasOpposingPositionAcrossTeams,
+  normalizePendingOrderList,
+  validateAuditorAgainstActivePendingConfig,
+  DEFAULT_TEAM_DESK_PARAMS,
+};
+
+if (process.env.SKIP_SERVER_LISTEN !== '1') {
+  startServer();
+}

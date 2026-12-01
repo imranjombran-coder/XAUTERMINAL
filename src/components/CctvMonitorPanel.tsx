@@ -260,7 +260,9 @@ const CctvMonitorPanelInner: React.FC<CctvMonitorPanelProps> = ({
                     : activePos
                     ? `${activePos.direction} AKTIF @ $${activePos.openPrice.toFixed(2)} (${activePos.volume.toFixed(2)} Lot)`
                     : engine.pendingOrders.length > 0
-                    ? `OCO PENDING (${engine.pendingOrders.length} STOP ORDER)`
+                    ? `OCO PENDING (${engine.pendingOrders
+                        .map((po) => String(po.orderType || '').replace('_', ' '))
+                        .join(' + ')})`
                     : engine.statusLabel}
                 </div>
                 {activePos ? (

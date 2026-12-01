@@ -1,0 +1,12 @@
+{
+  "fetchedAtMs": 1796029762408,
+  "lastUpstreamAttemptMs": 1796029762408,
+  "lastSyncedSession": "London",
+  "syncTrigger": "MANUAL_NEWS_SYNC",
+  "spotPriceAtSync": 3654.62,
+  "modelUsed": "gemini-4-hydrogen (Google Search)",
+  "staleFilteredCount": 0,
+  "rawLevels": [],
+  "sources": [],
+  "lastError": "Kuota pencarian eksternal sementara penuh (429)"
+}

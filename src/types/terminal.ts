@@ -56,6 +56,26 @@ export type BiasMandate = 'AUTO_6TF' | 'BULLISH_ONLY' | 'BEARISH_ONLY' | 'HOLD';
 
 export type AllSessionBiasMandates = Record<TradingSessionKey, BiasMandate>;
 
+export type SessionBiasPredictionSource =
+  | 'AI_AUDITOR'
+  | 'NEWS_AND_CARRYOVER'
+  | 'LIVE_ACTIVE'
+  | 'ANTI_DEADLOCK'
+  | 'DEFAULT';
+
+export interface SessionBiasPredictionEntry {
+  mandate: BiasMandate;
+  source: SessionBiasPredictionSource;
+  basisSummary: string;
+  rationale: string;
+  catalystLabel: string | null;
+  confidence: number;
+  isPreSessionPrediction: boolean;
+  updatedAt: string;
+}
+
+export type AllSessionBiasPredictions = Record<TradingSessionKey, SessionBiasPredictionEntry>;
+
 export type EffectiveDirectionalBias = 'BULLISH' | 'BEARISH' | 'HOLD';
 
 export type PriorityLeg = 'STOP' | 'LIMIT' | 'BALANCED';
@@ -120,16 +140,38 @@ export interface AiAuditorTeamEntryDecision {
   reason: string;
   geminiRuleNote: string;
   isolatedFromOtherTeam: boolean;
+  crossTeamNettingBlocked?: boolean;
+  opposingTeam?: 'Tim ICT Ring Squad' | 'Tim OCO' | '';
   checkedAt: string;
 }
 
 export interface AiAuditorDualTeamApprovalSnapshot {
   oco: AiAuditorTeamEntryDecision;
   ict: AiAuditorTeamEntryDecision;
+  vetoAuthority?: 'MEJA_7_AI_INDICATOR';
+  aiBrainStatus?: 'ONLINE' | 'DEGRADED' | 'OFFLINE_CIRCUIT_OPEN';
+  failClosedActive?: boolean;
+  failClosedReason?: string;
+  circuitBreakerState?: 'CLOSED' | 'OPEN' | 'HALF_OPEN';
   geminiSyncedAt: string | null;
   geminiModelUsed: string | null;
   geminiDirectiveSummary: string;
   updatedAt: string;
+}
+
+export interface HtfContextGuardSnapshot {
+  monthlyBias: DmsBias;
+  monthlyAdx: number;
+  weeklyKeyLevels: { support: number[]; resistance: number[] };
+  dailyBias: DmsBias;
+  dailyStructure: 'BOS_BULL' | 'BOS_BEAR' | 'CHOCH_BULL' | 'CHOCH_BEAR' | 'RANGE';
+
+  // Output keputusan filter (bukan skor entry)
+  allowsLongs: boolean;       // true jika MN/W1/D1 tidak melarang BUY
+  allowsShorts: boolean;      // true jika MN/W1/D1 tidak melarang SELL
+  lotSizeModifier: number;    // 1.0 = normal, 0.75 = warm-up, 0.5 = hati-hati, 0.0 = block total
+  minScoreBonus: number;      // Tambahan skor wajib jika lawan tren HTF
+  contextLabel: string;       // Label deskriptif untuk dashboard
 }
 
 export interface TopDownMomentumSummary {
@@ -211,6 +253,7 @@ export interface EngineFeedData {
   sessionAdxOperators?: AllSessionAdxOperators;
   activeBiasMandate?: BiasMandate;
   sessionBiasMandates?: AllSessionBiasMandates;
+  sessionBiasPredictions?: AllSessionBiasPredictions;
   entryAllowed?: boolean;
   antiFakeoutReason?: string;
   adxSource: string;
@@ -221,6 +264,7 @@ export interface EngineFeedData {
   pullbackReversal?: PullbackReversalSnapshot;
   liquiditySweep?: LiquiditySweepSnapshot;
   downTopFlip?: DownTopFlipSnapshot;
+  htfContextGuard?: HtfContextGuardSnapshot;
   sharpBrief?: AiIndicatorSharpBrief;
   liveExnessCapital?: LiveExnessCapitalSnapshot;
   meetingSession?: MeetingRoomSessionState | null;
@@ -550,8 +594,10 @@ export interface DownTopFlipStep {
 }
 
 export type ProactiveFlipScoutVerdict =
+  | 'OVERRIDE_REQUEST'
   | 'APPROVED_OVERRIDE_OCO'
   | 'APPROVED_COMMAND_OCO'
+  | 'HELD'
   | 'HELD_OPEN_POSITION'
   | 'HELD_SAME_DIRECTION'
   | 'HELD_MEETING_OR_COOLDOWN'
@@ -678,6 +724,8 @@ export interface AtrVolatilitySynergySnapshot {
   activeRule: SessionAtrVolatilityRule;
   sessionRules: Record<SessionRuleProfileKey, SessionAtrVolatilityRule>;
   meja5AtrGuard?: Meja5AdaptiveAtrGuardSnapshot;
+  meja5AuthorityRole?: 'RISK_ADVISORY_ONLY';
+  vetoAuthority?: 'MEJA_7_AI_INDICATOR';
   syncedAt: string;
 }
 
@@ -697,7 +745,8 @@ export interface FlipVetoAssessment {
     | 'EXTREME_ATR_SPIKE'
     | 'DEAD_MARKET_ATR'
     | 'COUNTER_STRONG_ADX_EXPANSION'
-    | 'SESSION_WHIPSAW_RISK';
+    | 'SESSION_WHIPSAW_RISK'
+    | 'HTF_MONTHLY_BLOCK';
   pillars: FlipVetoPillarBreakdown;
   reasons: string[];
   shortHeadline: string;
@@ -731,6 +780,7 @@ export interface ProactiveFlipScoutSnapshot {
   targetBias: EffectiveDirectionalBias;
   topDownBiasBeforeOverride: EffectiveDirectionalBias;
   overridesTopDown6Tf: boolean;
+  overrideGateQualified?: boolean;
   auditorVerdict: ProactiveFlipScoutVerdict;
   auditorReason: string;
   triggerEvidence: string;
@@ -869,11 +919,20 @@ export interface ActiveProfitRuntimeSnapshot {
   trailRegime: DynamicTrailRegime;
   effectiveTrailStepUsd: number;
   smartBeThresholdUsd: number;
+  effectiveBeLockBufferUsd?: number;
   partialTpStatus: 'IDLE' | 'READY' | 'EXECUTED_50PCT' | 'SINGLE_TICKET_001';
   partialTpTargetDistUsd: number;
   reanchorCountCycle: number;
   lastReanchorReason: string;
   beTrailGate?: PatientBeTrailGateSnapshot;
+  earlyWarningTightened?: boolean;
+  earlyWarningReason?: string;
+  reverseTrailingActive?: boolean;
+  reverseTrailingAdxGate?: number;
+  reverseTrailToken?: 'REVERSE_TRAIL_OVERRIDE' | null;
+  reverseTrailingOrderId?: string;
+  reverseTrailingOrderType?: 'BUY_STOP' | 'SELL_STOP';
+  reverseTrailingOrderPrice?: number;
 }
 
 export interface SessionOcoParams {
@@ -1170,6 +1229,7 @@ export interface AuditorDirective {
   orderModes?: AllSessionOrderModes;
   adxOperators?: AllSessionAdxOperators;
   biasMandates?: AllSessionBiasMandates;
+  sessionBiasPredictions?: AllSessionBiasPredictions;
   tradesEvaluated?: number;
   mistakeAnalysis?: string;
   learnedRule?: string;
@@ -1253,6 +1313,7 @@ export interface AiAuditorState {
   sessionOrderModes?: AllSessionOrderModes;
   sessionAdxOperators?: AllSessionAdxOperators;
   sessionBiasMandates?: AllSessionBiasMandates;
+  sessionBiasPredictions?: AllSessionBiasPredictions;
   auditorLessons?: AuditorLesson[];
   reasoning: string;
   lastAuditAt: string;
@@ -1340,6 +1401,7 @@ export interface OcoEngineSnapshot {
   sessionAdxOperators?: AllSessionAdxOperators;
   activeBiasMandate?: BiasMandate;
   sessionBiasMandates?: AllSessionBiasMandates;
+  sessionBiasPredictions?: AllSessionBiasPredictions;
   effectiveBias?: EffectiveDirectionalBias;
   biasAlignmentStatus?: 'ALIGNED' | 'CONFLICT' | 'HOLD';
   priorityLeg?: PriorityLeg;
@@ -1790,6 +1852,8 @@ export interface RingSquadAiVetoGate {
   meja5GuardTier?: Meja5AtrGuardTier;
   meja5GuardAdjustmentSummary?: string;
   momentumExhaustedBlocked?: boolean;
+  vetoAuthority?: 'MEJA_7_AI_INDICATOR';
+  failClosedVeto?: boolean;
   reasons: string[];
   headline: string;
   checkedAt: string;
@@ -1930,6 +1994,21 @@ export interface RingSquadDynamicRiskPlan {
   earlyCutAdxThreshold: number;
   earlyCutSignalActive: boolean;
   earlyCutSummary: string;
+  rrMode?: 'EXPANSION_2X_PLUS' | 'ADAPTIVE_CAPPED' | 'HYSTERESIS_HELD' | 'BLOCKED_SAFETY_FLOOR';
+  avgRange20Usd?: number;
+  sessionTpCapUsd?: number;
+  rrHysteresisHeld?: boolean;
+  rrSafetyFloorBlocked?: boolean;
+  rrRationale?: string;
+  anchorRelaxationActive?: boolean;
+  expansionOverrideOteActive?: boolean;
+  weeklyKeyLevelsRef?: {
+    support: number[];
+    resistance: number[];
+    nearestResistanceUsd: number | null;
+    nearestSupportUsd: number | null;
+    note: string;
+  };
 }
 
 export interface RingSquadA6MetricReport {

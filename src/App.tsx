@@ -12,6 +12,7 @@ import {
 import { SettingsModal } from './components/SettingsModal';
 import { KillSwitchModal } from './components/KillSwitchModal';
 import { TerminalToast, ToastMessage } from './components/TerminalToast';
+import { TerminalLogs } from './components/TerminalLogs';
 import {
   DESKS_META,
   DeskNumber,
@@ -46,6 +47,7 @@ import {
   AiAuditorState,
   AllSessionAdxOperators,
   AllSessionBiasMandates,
+  AllSessionBiasPredictions,
   AllSessionOcoParams,
   AllSessionOrderModes,
   AtrVolatilitySynergySnapshot,
@@ -107,6 +109,7 @@ import {
   formatAdxOperatorSymbol,
   formatRupiahPlain,
   getDefaultAiAuditorLearningBundle,
+  getDefaultSessionBiasPredictions,
   getGlobalSessionClock,
   getStoredAdaptiveLearning,
   getStoredAiAuditorLearningBundle,
@@ -120,6 +123,7 @@ import {
   getStoredFlipTimestamps,
   getStoredSessionAdxOperators,
   getStoredSessionBiasMandates,
+  getStoredSessionBiasPredictions,
   getStoredSessionOrderModes,
   getStoredSoundMuted,
   getStoredTrades,
@@ -131,6 +135,7 @@ import {
   passesAdxCondition,
   sanitizeAllSessionAdxOperators,
   sanitizeAllSessionBiasMandates,
+  sanitizeAllSessionBiasPredictions,
   sanitizeAllSessionOrderModes,
   sanitizeCompoundingPlan,
   sanitizeDeskDirectivesMap,
@@ -149,6 +154,7 @@ import {
   saveStoredFlipTimestamps,
   saveStoredSessionAdxOperators,
   saveStoredSessionBiasMandates,
+  saveStoredSessionBiasPredictions,
   saveStoredSessionOrderModes,
   saveStoredTrades,
   toAccountIdr,
@@ -289,6 +295,8 @@ export default function App() {
     setIsSettingsOpen(true);
   }, []);
   const [isKillSwitchModalOpen, setIsKillSwitchModalOpen] = useState<boolean>(false);
+  const [isFrontLogCollapsed, setIsFrontLogCollapsed] = useState<boolean>(false);
+  const [isFrontLogExpanded, setIsFrontLogExpanded] = useState<boolean>(false);
   const [killSwitchActive, setKillSwitchActive] = useState<boolean>(() => {
     try {
       return localStorage.getItem(STORAGE_KEYS.KILL_SWITCH) === 'true';
@@ -337,6 +345,7 @@ export default function App() {
     sessionAdxOperators: getStoredSessionAdxOperators(),
     activeBiasMandate: getStoredSessionBiasMandates()[getWitaTradingSession()],
     sessionBiasMandates: getStoredSessionBiasMandates(),
+    sessionBiasPredictions: getStoredSessionBiasPredictions(),
     entryAllowed: false,
     antiFakeoutReason: 'ADX(H4) 24.2 < Target 33, OCO searah bias ditahan (Sideways)',
     adxSource: 'Top-Down 6-TF Wilder ADX(14) H4→H1→M30→M15→M5→M1 · DSM & DI_Diff',
@@ -397,6 +406,11 @@ export default function App() {
   );
   const sessionBiasMandatesRef = useRef<AllSessionBiasMandates>(sessionBiasMandates);
   sessionBiasMandatesRef.current = sessionBiasMandates;
+  const [sessionBiasPredictions, setSessionBiasPredictions] = useState<AllSessionBiasPredictions>(
+    () => getStoredSessionBiasPredictions()
+  );
+  const sessionBiasPredictionsRef = useRef<AllSessionBiasPredictions>(sessionBiasPredictions);
+  sessionBiasPredictionsRef.current = sessionBiasPredictions;
   const [auditorDirective, setAuditorDirective] = useState<AuditorDirective | null>(() =>
     localDb.getAuditorDirective()
   );
@@ -1398,6 +1412,20 @@ export default function App() {
             : sessionBiasMandatesRef.current,
           currSession
         );
+        const resolvedBiasPredictions = json.data.sessionBiasPredictions
+          ? sanitizeAllSessionBiasPredictions(
+              json.data.sessionBiasPredictions,
+              sessionBiasPredictionsRef.current
+            )
+          : sessionBiasPredictionsRef.current;
+        if (
+          json.data.sessionBiasPredictions &&
+          JSON.stringify(resolvedBiasPredictions) !== JSON.stringify(sessionBiasPredictionsRef.current)
+        ) {
+          setSessionBiasPredictions(resolvedBiasPredictions);
+          sessionBiasPredictionsRef.current = resolvedBiasPredictions;
+          saveStoredSessionBiasPredictions(resolvedBiasPredictions);
+        }
         const effectiveBias: EffectiveDirectionalBias =
           json.data.effectiveBias ??
           serverTopDown?.effectiveBias ??
@@ -1441,6 +1469,7 @@ export default function App() {
           sessionAdxOperators: sessionAdxOperatorsRef.current,
           activeBiasMandate,
           sessionBiasMandates: resolvedBiasMandates,
+          sessionBiasPredictions: resolvedBiasPredictions,
           effectiveBias,
           biasAlignmentStatus,
           priorityLeg,
@@ -1488,6 +1517,7 @@ export default function App() {
                 previousParams: auditorStateRef.current.currentParams,
                 currentParams: json.data.allSessionParams,
                 sessionBiasMandates: resolvedBiasMandates,
+                sessionBiasPredictions: resolvedBiasPredictions,
                 updatedAt: json.data.auditorUpdatedAt,
               });
               setAuditorState(hydratedFeedAud);
@@ -1593,6 +1623,7 @@ export default function App() {
             sessionAdxOperators: sessionAdxOperatorsRef.current,
             activeBiasMandate,
             sessionBiasMandates: resolvedBiasMandates,
+            sessionBiasPredictions: resolvedBiasPredictions,
             effectiveBias,
             biasAlignmentStatus,
             priorityLeg,
@@ -2213,6 +2244,9 @@ export default function App() {
       const activeBiasMandates = forceReset
         ? { ...DEFAULT_ALL_SESSION_BIAS_MANDATES }
         : sessionBiasMandatesRef.current;
+      const activeBiasPredictions = forceReset
+        ? getDefaultSessionBiasPredictions(sess)
+        : sessionBiasPredictionsRef.current;
       const activeBundle = forceReset
         ? getDefaultAiAuditorLearningBundle()
         : learningBundleRef.current;
@@ -2235,6 +2269,7 @@ export default function App() {
         sessionAdxOperators: activeAdxOps,
         activeBiasMandate: activeBiasMandates[sess] ?? 'AUTO_6TF',
         sessionBiasMandates: activeBiasMandates,
+        sessionBiasPredictions: activeBiasPredictions,
         currentAdxThreshold: activeParams.adxH4,
       }));
 
@@ -2258,6 +2293,7 @@ export default function App() {
             sessionOrderModes: activeModes,
             sessionAdxOperators: activeAdxOps,
             sessionBiasMandates: activeBiasMandates,
+            sessionBiasPredictions: activeBiasPredictions,
             teamDeskParams: activeBundle.teamDeskParams,
             deskDirectives: activeBundle.deskDirectives,
             slRiskDirectives: activeBundle.slRiskDirectives,
@@ -2277,6 +2313,15 @@ export default function App() {
           const syncJson = await syncRes.json().catch(() => null);
           if (syncJson?.crossDeskLearning) {
             setCrossDeskLearning(syncJson.crossDeskLearning as CrossDeskLearningProfile);
+          }
+          if (syncJson?.sessionBiasPredictions) {
+            const syncedPreds = sanitizeAllSessionBiasPredictions(
+              syncJson.sessionBiasPredictions,
+              sessionBiasPredictionsRef.current
+            );
+            setSessionBiasPredictions(syncedPreds);
+            sessionBiasPredictionsRef.current = syncedPreds;
+            saveStoredSessionBiasPredictions(syncedPreds);
           }
         }
         if (!isEngineRunningRef.current) {
@@ -2301,6 +2346,7 @@ export default function App() {
       sessionOrderModes?: AllSessionOrderModes;
       sessionAdxOperators?: AllSessionAdxOperators;
       sessionBiasMandates?: AllSessionBiasMandates;
+      sessionBiasPredictions?: AllSessionBiasPredictions;
       teamDeskParams?: TeamDeskParameters;
       deskDirectives?: DeskDirectivesMap;
       slRiskDirectives?: SlRiskDirectivesMap;
@@ -2390,6 +2436,22 @@ export default function App() {
           saveStoredSessionBiasMandates(syncedMandates);
         }
 
+        if (
+          res.sessionBiasPredictions &&
+          (hasNewerServerRules ||
+            sessionBiasPredictionsRef.current.Asia.source === 'DEFAULT' ||
+            sessionBiasPredictionsRef.current.London.source === 'DEFAULT' ||
+            sessionBiasPredictionsRef.current.NewYork.source === 'DEFAULT')
+        ) {
+          const syncedPredictions = sanitizeAllSessionBiasPredictions(
+            res.sessionBiasPredictions,
+            sessionBiasPredictionsRef.current
+          );
+          setSessionBiasPredictions(syncedPredictions);
+          sessionBiasPredictionsRef.current = syncedPredictions;
+          saveStoredSessionBiasPredictions(syncedPredictions);
+        }
+
         const localBundleTs = learningBundleRef.current.updatedAt
           ? Date.parse(learningBundleRef.current.updatedAt)
           : 0;
@@ -2465,6 +2527,7 @@ export default function App() {
             sessionOrderModes: sessionOrderModesRef.current,
             sessionAdxOperators: sessionAdxOperatorsRef.current,
             sessionBiasMandates: sessionBiasMandatesRef.current,
+            sessionBiasPredictions: sessionBiasPredictionsRef.current,
             auditorLessons: Array.isArray(res.lessons) ? res.lessons : auditorLessonsRef.current,
             reasoning: res.latestDirective?.reasoning || auditorStateRef.current.reasoning,
             lastAuditAt: res.updatedAt || auditorStateRef.current.lastAuditAt,
@@ -2492,6 +2555,7 @@ export default function App() {
             sessionAdxOperators: sessionAdxOperatorsRef.current,
             activeBiasMandate: sessionBiasMandatesRef.current[sess] ?? 'AUTO_6TF',
             sessionBiasMandates: sessionBiasMandatesRef.current,
+            sessionBiasPredictions: sessionBiasPredictionsRef.current,
             currentAdxThreshold: sessCfg.adxH4,
           }));
         } else if (hasNewerLocalRules) {
@@ -3851,6 +3915,21 @@ export default function App() {
         sessionBiasMandatesRef.current = resolvedSessionBiasMandates;
         saveStoredSessionBiasMandates(resolvedSessionBiasMandates);
       }
+      const resolvedSessionBiasPredictions = eng.sessionBiasPredictions
+        ? sanitizeAllSessionBiasPredictions(
+            eng.sessionBiasPredictions,
+            sessionBiasPredictionsRef.current
+          )
+        : sessionBiasPredictionsRef.current;
+      if (
+        eng.sessionBiasPredictions &&
+        JSON.stringify(resolvedSessionBiasPredictions) !==
+          JSON.stringify(sessionBiasPredictionsRef.current)
+      ) {
+        setSessionBiasPredictions(resolvedSessionBiasPredictions);
+        sessionBiasPredictionsRef.current = resolvedSessionBiasPredictions;
+        saveStoredSessionBiasPredictions(resolvedSessionBiasPredictions);
+      }
       if (eng.auditorUpdatedAt) {
         const tickAudMs = Date.parse(eng.auditorUpdatedAt);
         const localAudMs = auditorStateRef.current.updatedAt
@@ -3863,6 +3942,7 @@ export default function App() {
               previousParams: auditorStateRef.current.currentParams,
               currentParams: eng.allSessionParams,
               sessionBiasMandates: resolvedSessionBiasMandates,
+              sessionBiasPredictions: resolvedSessionBiasPredictions,
               updatedAt: eng.auditorUpdatedAt,
             });
             setAuditorState(hydratedTickAud);
@@ -3968,6 +4048,7 @@ export default function App() {
         sessionAdxOperators: resolvedSessionAdxOperators,
         activeBiasMandate: resolvedActiveBiasMandate,
         sessionBiasMandates: resolvedSessionBiasMandates,
+        sessionBiasPredictions: resolvedSessionBiasPredictions,
         entryAllowed: liveEntryAllowed,
         antiFakeoutReason: typeof ind.antiFakeoutReason === 'string' ? ind.antiFakeoutReason : prev.antiFakeoutReason,
         antiDeadlock: eng.antiDeadlock ?? prev.antiDeadlock,
@@ -4652,6 +4733,7 @@ export default function App() {
         sessionOrderModes: nextState.sessionOrderModes ?? sessionOrderModesRef.current,
         sessionAdxOperators: nextState.sessionAdxOperators ?? sessionAdxOperatorsRef.current,
         sessionBiasMandates: nextState.sessionBiasMandates ?? sessionBiasMandatesRef.current,
+        sessionBiasPredictions: nextState.sessionBiasPredictions ?? sessionBiasPredictionsRef.current,
         auditorLessons: nextState.auditorLessons ?? auditorLessonsRef.current.slice(0, 20),
       };
       const normalized = normalizeAiAuditorState(enriched);
@@ -5026,6 +5108,7 @@ export default function App() {
             sessionOrderModes: sessionOrderModesRef.current,
             sessionAdxOperators: sessionAdxOperatorsRef.current,
             sessionBiasMandates: sessionBiasMandatesRef.current,
+            sessionBiasPredictions: sessionBiasPredictionsRef.current,
             teamDeskParams: learningBundleRef.current.teamDeskParams,
             deskDirectives: learningBundleRef.current.deskDirectives,
             slRiskDirectives: learningBundleRef.current.slRiskDirectives,
@@ -5195,6 +5278,16 @@ export default function App() {
         sessionBiasMandatesRef.current = nextBiasMandates;
         saveStoredSessionBiasMandates(nextBiasMandates);
 
+        const nextBiasPredictions = sanitizeAllSessionBiasPredictions(
+          json.nextBiasPredictions ??
+            json.sessionBiasPredictions ??
+            sessionBiasPredictionsRef.current,
+          sessionBiasPredictionsRef.current
+        );
+        setSessionBiasPredictions(nextBiasPredictions);
+        sessionBiasPredictionsRef.current = nextBiasPredictions;
+        saveStoredSessionBiasPredictions(nextBiasPredictions);
+
         const directiveObj: AuditorDirective = {
           id: String(json.directiveId || `aud-dir-${Date.now()}`),
           action: actionType,
@@ -5211,6 +5304,7 @@ export default function App() {
           orderModes: nextOrderModes,
           adxOperators: nextAdxOperators,
           biasMandates: nextBiasMandates,
+          sessionBiasPredictions: nextBiasPredictions,
           issuedAt: json.auditedAt || nowIso,
           tradesEvaluated: last5Trades.length,
           mistakeAnalysis,
@@ -5241,6 +5335,7 @@ export default function App() {
           sessionOrderModes: nextOrderModes,
           sessionAdxOperators: nextAdxOperators,
           sessionBiasMandates: nextBiasMandates,
+          sessionBiasPredictions: nextBiasPredictions,
           auditorLessons: auditorLessonsRef.current.slice(0, 20),
           reasoning: reasoningText,
           lastAuditAt: json.auditedAt || nowIso,
@@ -5268,6 +5363,7 @@ export default function App() {
             sessionAdxOperators: nextAdxOperators,
             activeBiasMandate: nextBiasMandates[currSessAfterAudit] ?? 'AUTO_6TF',
             sessionBiasMandates: nextBiasMandates,
+            sessionBiasPredictions: nextBiasPredictions,
             currentAdxThreshold: newSessParams.adxH4,
             cooldownUntil: nextAuditorCooldownUntil,
             ...(actionType === 'UPDATE_RULES' && prev.condition === 'PAUSED_COOLDOWN'
@@ -5490,6 +5586,11 @@ export default function App() {
     sessionBiasMandatesRef.current = resetBiasMandates;
     saveStoredSessionBiasMandates(resetBiasMandates);
 
+    const resetBiasPredictions = getDefaultSessionBiasPredictions(getWitaTradingSession());
+    setSessionBiasPredictions(resetBiasPredictions);
+    sessionBiasPredictionsRef.current = resetBiasPredictions;
+    saveStoredSessionBiasPredictions(resetBiasPredictions);
+
     const nextState: AiAuditorState = {
       ...auditorStateRef.current,
       previousParams: {
@@ -5502,6 +5603,7 @@ export default function App() {
         London: { ...DEFAULT_ALL_SESSION_PARAMS.London },
         NewYork: { ...DEFAULT_ALL_SESSION_PARAMS.NewYork },
       },
+      sessionBiasPredictions: resetBiasPredictions,
       reasoning: '',
       lastAuditAt: '',
       lastAuditedClosedCount: closedTradesCount,
@@ -5519,6 +5621,7 @@ export default function App() {
       sessionAdxOperators: resetAdxOps,
       activeBiasMandate: resetBiasMandates[getWitaTradingSession()],
       sessionBiasMandates: resetBiasMandates,
+      sessionBiasPredictions: resetBiasPredictions,
       condition: prev.condition === 'PAUSED_COOLDOWN' ? 'IDLE' : prev.condition,
     }));
     appendLog(
@@ -5616,6 +5719,14 @@ export default function App() {
 
       setSessionBiasMandates(restoredData.sessionBiasMandates);
       sessionBiasMandatesRef.current = restoredData.sessionBiasMandates;
+
+      const restoredPredictions = sanitizeAllSessionBiasPredictions(
+        restoredData.auditorState.sessionBiasPredictions,
+        getDefaultSessionBiasPredictions(getWitaTradingSession())
+      );
+      setSessionBiasPredictions(restoredPredictions);
+      sessionBiasPredictionsRef.current = restoredPredictions;
+      saveStoredSessionBiasPredictions(restoredPredictions);
 
       setAuditorLessons(restoredData.auditorLessons);
       auditorLessonsRef.current = restoredData.auditorLessons;
@@ -6139,6 +6250,37 @@ export default function App() {
         />
       </main>
 
+      {/* Transparent Front-of-Animation LOG TERMINAL ROBOT Overlay */}
+      <div
+        aria-label="Log Terminal Robot Transparan"
+        className={`fixed bottom-16 left-3 z-30 pointer-events-none transition-[width] duration-150 ${
+          isFrontLogCollapsed
+            ? 'w-[min(92vw,380px)]'
+            : isFrontLogExpanded
+              ? 'w-[min(94vw,640px)]'
+              : 'w-[min(92vw,470px)]'
+        }`}
+      >
+        <div className="pointer-events-auto">
+          <TerminalLogs
+            logs={logs}
+            isRunning={engineSnapshot.isRunning}
+            currentStepMessage={engineSnapshot.isRunning ? engineSnapshot.statusLabel : undefined}
+            onClearLogs={handleClearAllLogs}
+            variant="transparentOverlay"
+            maxHeightClass={
+              isFrontLogExpanded
+                ? 'max-h-[300px] sm:max-h-[380px]'
+                : 'max-h-[175px] sm:max-h-[210px]'
+            }
+            isCollapsed={isFrontLogCollapsed}
+            onToggleCollapse={() => setIsFrontLogCollapsed((v) => !v)}
+            isExpandedSize={isFrontLogExpanded}
+            onToggleExpandSize={() => setIsFrontLogExpanded((v) => !v)}
+          />
+        </div>
+      </div>
+
       {/* RETRO COMPUTER WINDOW MODAL FOR DESKS 1–7 (mounted only when open) */}
       {selectedDesk !== null && (
         <ModalErrorBoundary
@@ -6184,6 +6326,7 @@ export default function App() {
             sessionOrderModes={sessionOrderModes}
             sessionAdxOperators={sessionAdxOperators}
             sessionBiasMandates={sessionBiasMandates}
+            sessionBiasPredictions={sessionBiasPredictions}
             compoundingPlan={compoundingPlan}
             onReanalyzeStructure={handleReanalyzeStructure}
             isReanalyzingStructure={isReanalyzingStructure}

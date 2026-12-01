@@ -6,6 +6,7 @@ import {
   AiAuditorState,
   AllSessionAdxOperators,
   AllSessionBiasMandates,
+  AllSessionBiasPredictions,
   AllSessionOcoParams,
   AllSessionOrderModes,
   AuditorDirective,
@@ -25,6 +26,8 @@ import {
   PreFillStrictness,
   RetroEvalVerdict,
   SessionBiasFilterMode,
+  SessionBiasPredictionEntry,
+  SessionBiasPredictionSource,
   SessionOcoParams,
   SetupQualityGrade,
   SlRiskDirectivesMap,
@@ -159,6 +162,7 @@ export const STORAGE_KEYS = {
   AI_AUDITOR_ORDER_MODES: 'xauusd_ai_auditor_order_modes_v1',
   AI_AUDITOR_ADX_OPERATORS: 'xauusd_ai_auditor_adx_operators_v1',
   AI_AUDITOR_BIAS_MANDATES: 'xauusd_ai_auditor_bias_mandates_v1',
+  AI_AUDITOR_BIAS_PREDICTIONS: 'xauusd_ai_auditor_bias_predictions_v1',
   AI_AUDITOR_LEARNING_BUNDLE: 'xauusd_ai_auditor_learning_bundle_v1',
   COMPOUNDING_PLAN: 'xauusd_compounding_plan_1m_v1',
 };
@@ -713,18 +717,107 @@ export function sanitizeAllSessionBiasMandates(
 }
 
 /**
- * Larangan mutlak prediksi bias sebelum sesi dimulai:
- * Hanya sesi yang sedang aktif saat ini yang boleh menyimpan mandat bias hasil analisa live;
- * sesi lain yang belum mulai / tidak aktif WAJIB berstatus 'AUTO_6TF'.
+ * Pertahankan mandat bias & prediksi pra-sesi di ketiga sesi (Asia, London, NewYork)
+ * tanpa menghapus prediksi sesi yang belum dimulai.
  */
 export function enforceActiveSessionBiasMandates(
   mandates: AllSessionBiasMandates,
-  activeSession: TradingSessionKey = getWitaTradingSession()
+  _activeSession: TradingSessionKey = getWitaTradingSession()
 ): AllSessionBiasMandates {
+  return sanitizeAllSessionBiasMandates(mandates);
+}
+
+export function sanitizeSessionBiasPredictionSource(
+  raw: unknown,
+  fallback: SessionBiasPredictionSource = 'DEFAULT'
+): SessionBiasPredictionSource {
+  const s = String(raw || '').trim().toUpperCase();
+  if (
+    s === 'AI_AUDITOR' ||
+    s === 'NEWS_AND_CARRYOVER' ||
+    s === 'LIVE_ACTIVE' ||
+    s === 'ANTI_DEADLOCK' ||
+    s === 'DEFAULT'
+  ) {
+    return s;
+  }
+  return fallback;
+}
+
+export function getDefaultSessionBiasPredictionEntry(
+  mandate: BiasMandate = 'AUTO_6TF',
+  isPreSessionPrediction = true
+): SessionBiasPredictionEntry {
   return {
-    Asia: activeSession === 'Asia' ? sanitizeBiasMandate(mandates.Asia, 'AUTO_6TF') : 'AUTO_6TF',
-    London: activeSession === 'London' ? sanitizeBiasMandate(mandates.London, 'AUTO_6TF') : 'AUTO_6TF',
-    NewYork: activeSession === 'NewYork' ? sanitizeBiasMandate(mandates.NewYork, 'AUTO_6TF') : 'AUTO_6TF',
+    mandate,
+    source: 'DEFAULT',
+    basisSummary: isPreSessionPrediction ? 'Menunggu data berita & sesi' : 'Evaluasi live 6-TF',
+    rationale: isPreSessionPrediction
+      ? 'Belum ada katalis berita atau carryover sesi sebelumnya yang dominan; sementara mengikuti AUTO 6-TF.'
+      : 'Mengikuti momentum live 6-TF sesi berjalan.',
+    catalystLabel: null,
+    confidence: 50,
+    isPreSessionPrediction,
+    updatedAt: '',
+  };
+}
+
+export function getDefaultSessionBiasPredictions(
+  activeSession: TradingSessionKey = getWitaTradingSession()
+): AllSessionBiasPredictions {
+  return {
+    Asia: getDefaultSessionBiasPredictionEntry('AUTO_6TF', activeSession !== 'Asia'),
+    London: getDefaultSessionBiasPredictionEntry('AUTO_6TF', activeSession !== 'London'),
+    NewYork: getDefaultSessionBiasPredictionEntry('AUTO_6TF', activeSession !== 'NewYork'),
+  };
+}
+
+export function sanitizeAllSessionBiasPredictions(
+  raw: unknown,
+  fallback?: AllSessionBiasPredictions,
+  activeSession: TradingSessionKey = getWitaTradingSession()
+): AllSessionBiasPredictions {
+  const base = fallback ?? getDefaultSessionBiasPredictions(activeSession);
+  const src = (raw && typeof raw === 'object' ? raw : {}) as Partial<
+    Record<TradingSessionKey | 'NY', unknown>
+  >;
+  const sanitizeOne = (
+    rawItem: unknown,
+    fbItem: SessionBiasPredictionEntry,
+    sessKey: TradingSessionKey
+  ): SessionBiasPredictionEntry => {
+    const obj = (rawItem && typeof rawItem === 'object' ? rawItem : {}) as Record<string, unknown>;
+    const confNum = Number(obj.confidence);
+    return {
+      mandate: sanitizeBiasMandate(obj.mandate, fbItem.mandate),
+      source: sanitizeSessionBiasPredictionSource(obj.source, fbItem.source),
+      basisSummary:
+        typeof obj.basisSummary === 'string' && obj.basisSummary.trim()
+          ? obj.basisSummary.trim().slice(0, 64)
+          : fbItem.basisSummary,
+      rationale:
+        typeof obj.rationale === 'string' && obj.rationale.trim()
+          ? obj.rationale.trim().slice(0, 220)
+          : fbItem.rationale,
+      catalystLabel:
+        typeof obj.catalystLabel === 'string' && obj.catalystLabel.trim()
+          ? obj.catalystLabel.trim().slice(0, 96)
+          : null,
+      confidence: Number.isFinite(confNum) ? Math.max(0, Math.min(100, Math.round(confNum))) : fbItem.confidence,
+      isPreSessionPrediction:
+        typeof obj.isPreSessionPrediction === 'boolean'
+          ? obj.isPreSessionPrediction
+          : sessKey !== activeSession,
+      updatedAt:
+        typeof obj.updatedAt === 'string' && obj.updatedAt.trim()
+          ? obj.updatedAt.trim().slice(0, 64)
+          : fbItem.updatedAt,
+    };
+  };
+  return {
+    Asia: sanitizeOne(src.Asia, base.Asia, 'Asia'),
+    London: sanitizeOne(src.London, base.London, 'London'),
+    NewYork: sanitizeOne(src.NewYork ?? src.NY, base.NewYork, 'NewYork'),
   };
 }
 
@@ -1495,6 +1588,12 @@ export function normalizeAiAuditorState(
     obj.sessionBiasMandates && typeof obj.sessionBiasMandates === 'object' && !Array.isArray(obj.sessionBiasMandates)
       ? sanitizeAllSessionBiasMandates(obj.sessionBiasMandates)
       : undefined;
+  const sessionBiasPredictions =
+    obj.sessionBiasPredictions &&
+    typeof obj.sessionBiasPredictions === 'object' &&
+    !Array.isArray(obj.sessionBiasPredictions)
+      ? sanitizeAllSessionBiasPredictions(obj.sessionBiasPredictions)
+      : undefined;
   const auditorLessons = Array.isArray(obj.auditorLessons)
     ? (obj.auditorLessons as AuditorLesson[])
         .filter((x) => x && typeof x === 'object' && typeof x.id === 'string' && x.id.trim().length > 0)
@@ -1513,6 +1612,7 @@ export function normalizeAiAuditorState(
     ...(sessionOrderModes ? { sessionOrderModes } : {}),
     ...(sessionAdxOperators ? { sessionAdxOperators } : {}),
     ...(sessionBiasMandates ? { sessionBiasMandates } : {}),
+    ...(sessionBiasPredictions ? { sessionBiasPredictions } : {}),
     ...(auditorLessons ? { auditorLessons } : {}),
     reasoning: typeof obj.reasoning === 'string' ? obj.reasoning.slice(0, 500) : '',
     lastAuditAt,
@@ -1688,6 +1788,27 @@ export function saveStoredSessionBiasMandates(mandates: AllSessionBiasMandates):
   }
 }
 
+export function getStoredSessionBiasPredictions(): AllSessionBiasPredictions {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.AI_AUDITOR_BIAS_PREDICTIONS);
+    if (!raw) return getDefaultSessionBiasPredictions();
+    return sanitizeAllSessionBiasPredictions(JSON.parse(raw));
+  } catch {
+    return getDefaultSessionBiasPredictions();
+  }
+}
+
+export function saveStoredSessionBiasPredictions(predictions: AllSessionBiasPredictions): void {
+  try {
+    localStorage.setItem(
+      STORAGE_KEYS.AI_AUDITOR_BIAS_PREDICTIONS,
+      JSON.stringify(sanitizeAllSessionBiasPredictions(predictions))
+    );
+  } catch {
+    // Ignore storage error
+  }
+}
+
 export function getStoredAuditorLessons(): AuditorLesson[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEYS.AI_AUDITOR_LESSONS);
@@ -1739,7 +1860,7 @@ export const DEFAULT_TEAM_DESK_PARAMETERS: TeamDeskParameters = {
     stopLegMult: 1.0,
     swingSnapEnabled: true,
     wickBufferUsd: 0.3,
-    reanchorThresholdUsd: 0.65,
+    reanchorThresholdUsd: 1.5,
     structureAnchorPriority: 'ZONE_FIRST',
     structureZoneBufferUsd: 0.2,
     requireStructureConfluence: false,
@@ -1764,9 +1885,9 @@ export const DEFAULT_TEAM_DESK_PARAMETERS: TeamDeskParameters = {
     beTrailAuthorityMode: 'PATIENT_HOLD',
   },
   meja3Sell: {
-    slScaleMult: 1.0,
+    slScaleMult: 0.75,
     stepTrailUsd: 1.5,
-    beLockBufferUsd: 0.0,
+    beLockBufferUsd: 0.8,
     beTriggerAtrMult: 0.45,
     trailLockFactor: 0.4,
     cutLossDelaySec: 180,
@@ -1776,14 +1897,14 @@ export const DEFAULT_TEAM_DESK_PARAMETERS: TeamDeskParameters = {
     dynamicAdxTrailEnabled: true,
     expansionTrailMult: 1.45,
     exhaustionTrailMult: 0.55,
-    minBeHoldSec: 90,
+    minBeHoldSec: 180,
     beHoldMinAdx: 24,
     beHoldMinDiDiff: 4.0,
     beTrailAuthorityMode: 'PATIENT_HOLD',
   },
   meja4Flip: {
     flipEnabled: true,
-    minReversalScore: 56,
+    minReversalScore: 60,
     flipSlScaleMult: 1.0,
     maxConsecutiveFlips: 2,
   },
@@ -1810,10 +1931,10 @@ export const DEFAULT_SL_RISK_DIRECTIVES: SlRiskDirectivesMap = {
     rationale: 'Baseline awal Meja 2 BUY menunggu sampel data profit & loss terbaru.',
   },
   meja3Sell: {
-    slMinusDirective: 'SL- adaptif M1 x1.00 ($2.50–$9.00/oz) · cut-loss otomatis 180s bila minus.',
-    slBeDirective: 'Smart BE aktif di 0.45x ATR M1 (+buffer $0.00) setelah Gerbang Sabar 90s.',
+    slMinusDirective: 'SL- adaptif M1 x0.75 ($2.50–$9.00/oz) · cut-loss otomatis 180s bila minus.',
+    slBeDirective: 'Smart BE aktif di 0.45x ATR M1 (+buffer $0.80) setelah Gerbang Sabar 180s.',
     slPlusDirective: 'Trailing SL+ Step $1.50 (kunci 40%) · longgar saat ekspansi, rapat saat jenuh.',
-    rationale: 'Baseline awal Meja 3 SELL menunggu sampel data profit & loss terbaru.',
+    rationale: 'Parameter Meja 3 SELL diperketat berdasarkan evaluasi data live sesi Asia.',
   },
 };
 
@@ -1984,8 +2105,8 @@ export function sanitizeTeamDeskParameters(
       reanchorThresholdUsd: clampNum(
         m1.reanchorThresholdUsd,
         fallback.meja1Oco.reanchorThresholdUsd,
-        0.4,
         1.5,
+        3.0,
         2
       ),
       structureAnchorPriority: sanitizeStructureAnchorPriority(

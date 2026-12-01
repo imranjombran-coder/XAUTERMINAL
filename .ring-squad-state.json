@@ -1,30 +1,8 @@
 {
   "enabled": true,
-  "lastBias": "BUY",
-  "biasChangedAt": "2026-11-25T08:54:20.860Z",
-  "activeTrade": {
-    "ticketId": "6814206",
-    "direction": "BUY",
-    "lotSize": 0.01,
-    "entryPrice": 3664.71,
-    "slPrice": 3655.51,
-    "tpPrice": 3683.86,
-    "slUsd": 9.45,
-    "tpUsd": 18.9,
-    "slDistanceUsd": 9.45,
-    "tpDistanceUsd": 18.9,
-    "anchorType": "OB",
-    "openedAt": "2026-11-27T12:51:32.675Z",
-    "setupSummary": "BUY Intraday M15 [MSS + Killzone]",
-    "confluenceScore": 76,
-    "floatingUsd": 0,
-    "sessionLabel": "London",
-    "beApplied": false,
-    "beAppliedAt": null,
-    "beTriggerPrice": 3674.16,
-    "beLockPrice": 3664.96,
-    "earlyCutSignalActive": false
-  },
+  "lastBias": "NEUTRAL",
+  "biasChangedAt": "2026-11-30T09:01:56.568Z",
+  "activeTrade": null,
   "pendingBrokerMatchAtMs": 0,
   "pendingExpectedDirection": "BUY",
   "pendingExpectedLot": 0.01,
@@ -32,461 +10,492 @@
   "pendingExpectedTp": 3683.86,
   "trackedTicketIds": [
     "384687698801065984",
-    "6814206"
+    "6814206",
+    "ict-1",
+    "ict-be-1",
+    "p-0"
   ],
   "stats": {
-    "totalTrades": 0,
+    "totalTrades": 1,
     "wins": 0,
-    "losses": 0,
+    "losses": 1,
     "be": 0,
-    "netPnlUsd": 0,
-    "consecutiveLosses": 0
+    "netPnlUsd": -1008.6,
+    "consecutiveLosses": 1
   },
-  "adaptiveMinScoreBoost": 0,
-  "adaptiveGuardNote": "Mode standar aktif: patuhi bias ADX/DMS M15, konfluensi ICT (Sweep/MSS/OB/FVG/OTE), dan gerbang VETO AI Indikator.",
+  "adaptiveMinScoreBoost": 2,
+  "adaptiveGuardNote": "Auto-Decay 15m (-25%): boost skor dilonggarkan +4 → +2 pts (Min Skor 62).",
   "lastEntryAtMs": 1795783892675,
-  "lastBoostDecayAtMs": 1795783892675,
-  "boostDecaySteps": 0,
-  "lastBoostDecayAtIso": null,
-  "reviewHoldUntilMs": 0,
-  "lastReviewBubble": null,
-  "postLossCooldownUntilMs": 0,
+  "lastBoostDecayAtMs": 1796029497998,
+  "boostDecaySteps": 2,
+  "lastBoostDecayAtIso": "2026-11-30T09:04:57.998Z",
+  "reviewHoldUntilMs": 1796012935403,
+  "lastReviewBubble": "Audit LOSS: Entry M15 dilakukan sebelum Liquidity Swee...",
+  "postLossCooldownUntilMs": 1796013070403,
   "lastOrderAttemptAtMs": 1795783892675,
   "lastEarlyCutAttemptAtMs": 0,
   "lastVetoLogSig": "BUY|[MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.28 (1.20x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.20x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad.|Spread $0.50 melebihi batas sesi $0.48.",
-  "lastProposalLogSig": "BUY|BUY Intraday M15 [MSS + Killzone]|OB|CAPPED_MAX_ATR|29929731",
+  "lastProposalLogSig": "BUY|BUY Intraday M15 [OB-Retest + OTE]|OB|VALID|29933585",
   "lastSlCapLogSig": "BUY|OB|66.86|9.45|9976577",
   "lastToleranceLogSig": "",
+  "exhaustionActive": true,
+  "exhaustedDirection": "SELL",
+  "exhaustedSinceMs": 1796028609490,
+  "exhaustedCooldownUntilMs": 0,
+  "lastExhaustionRecoveryNote": "Menunggu pullback/konsolidasi selesai + dorongan ADX/DMS sehat (atau Auto-Release 15m).",
+  "lastExhaustionHoldLogSig": "",
   "lastQnaSessionKey": "London",
-  "lastQnaStructureSig": "BUY|FULL_CONFLUENCE|BULLISH|M15 HH_HL · BOS_BULL · H1 HH_HL",
-  "qnaSessionId": "qna-1795783497827",
-  "qnaTriggerReason": "Sinkronisasi Awal Intraday M15 (BUY · London)",
-  "qnaStartedAtMs": 1795783497827,
-  "qnaEndsAtMs": 1795783587827,
-  "qnaCooldownUntilMs": 1795783887827,
-  "lastQnaEndLoggedId": "qna-1795783497827",
-  "recentAudits": [],
-  "recentLogs": [
+  "lastQnaStructureSig": "NEUTRAL|CONFLICT_HOLD|NEUTRAL|M15 LH_LL · BOS_BEAR · H1 HH_HL",
+  "qnaSessionId": "qna-1796029456900",
+  "qnaTriggerReason": "Perubahan Bias/Struktur (NEUTRAL · CONFLICT_HOLD)",
+  "qnaStartedAtMs": 1796029456900,
+  "qnaEndsAtMs": 1796029546900,
+  "qnaCooldownUntilMs": 1796029846900,
+  "lastQnaEndLoggedId": "qna-1796029456900",
+  "recentAudits": [
     {
-      "id": "ring-1795598798354-4lde",
-      "timestamp": "09.26.38",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + FVG-Tap + OTE + Killzone] (Skor 92/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.04 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795598806333-fho9",
-      "timestamp": "09.26.46",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + FVG-Tap + OTE + Killzone] (Skor 92/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $9.95 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795598814498-lbh2",
-      "timestamp": "09.26.54",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + FVG-Tap + OTE + Killzone] (Skor 92/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $9.96 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795598822658-fzup",
-      "timestamp": "09.27.02",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.89 (1.23x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.23x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795598830649-xtbt",
-      "timestamp": "09.27.10",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + FVG-Tap + OTE + Killzone] (Skor 92/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $9.98 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795598845838-6qd1",
-      "timestamp": "09.27.25",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $9.98 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795598854963-eg3i",
-      "timestamp": "09.27.34",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + FVG-Tap + OTE + Killzone] (Skor 92/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $9.96 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795598863060-4co3",
-      "timestamp": "09.27.43",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + FVG-Tap + OTE + Killzone] (Skor 92/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $9.96 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795598871041-ys3j",
-      "timestamp": "09.27.51",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $9.98 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795598879382-e6tm",
-      "timestamp": "09.27.59",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + FVG-Tap + OTE + Killzone] (Skor 92/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $9.98 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795598887533-jvot",
-      "timestamp": "09.28.07",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + FVG-Tap + OTE + Killzone] (Skor 92/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.00 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795598900077-l1me",
-      "timestamp": "09.28.20",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.00 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795598911421-dxzr",
-      "timestamp": "09.28.31",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.00 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795598919860-cj35",
-      "timestamp": "09.28.39",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $9.99 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795598927963-xhc3",
-      "timestamp": "09.28.47",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.01 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795598936070-tk91",
-      "timestamp": "09.28.56",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.01 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795598944154-q5li",
-      "timestamp": "09.29.04",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.10 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795598960248-9a8j",
-      "timestamp": "09.29.20",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.06 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795598968338-rw88",
-      "timestamp": "09.29.28",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.05 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795598976702-g5co",
-      "timestamp": "09.29.36",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.04 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795598986352-5pft",
-      "timestamp": "09.29.46",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.01 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795598992900-85o7",
-      "timestamp": "09.29.52",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.03 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599008803-2o3k",
-      "timestamp": "09.30.08",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.90 (1.23x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.23x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599017001-qzyu",
-      "timestamp": "09.30.17",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.04 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599025205-vd8d",
-      "timestamp": "09.30.25",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.01 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599033267-an55",
-      "timestamp": "09.30.33",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.00 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599041379-5xoq",
-      "timestamp": "09.30.41",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.01 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599049480-15eh",
-      "timestamp": "09.30.49",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.02 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599057446-m5th",
-      "timestamp": "09.30.57",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.01 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599065515-x3x9",
-      "timestamp": "09.31.05",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.93 (1.24x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.24x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599073465-d1g8",
-      "timestamp": "09.31.13",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + FVG-Tap + OTE + Killzone] (Skor 92/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.11 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599081535-whg1",
-      "timestamp": "09.31.21",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.09 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599097685-yl2p",
-      "timestamp": "09.31.37",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.11 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599106270-3bl1",
-      "timestamp": "09.31.46",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.11 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599113749-v1wo",
-      "timestamp": "09.31.53",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.14 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599122559-fu2e",
-      "timestamp": "09.32.02",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + FVG-Tap + OTE + Killzone] (Skor 92/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.98 (1.24x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.24x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599130547-wm73",
-      "timestamp": "09.32.10",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.36 (1.20x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.20x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599138744-6ixm",
-      "timestamp": "09.32.18",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.31 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599147160-yqb1",
-      "timestamp": "09.32.27",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.32 (1.20x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.20x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599155362-skgc",
-      "timestamp": "09.32.35",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.32 (1.20x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.20x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599163468-hw0i",
-      "timestamp": "09.32.43",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.27 (1.20x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.20x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.51 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599171574-eaj5",
-      "timestamp": "09.32.51",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.21 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599179875-lpz6",
-      "timestamp": "09.32.59",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $11.10 (1.24x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.24x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599189940-pmih",
-      "timestamp": "09.33.09",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.27 (1.20x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.20x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599196065-529u",
-      "timestamp": "09.33.16",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.30 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599204106-fo0e",
-      "timestamp": "09.33.24",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.27 (1.20x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.20x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599212188-33b2",
-      "timestamp": "09.33.32",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.26 (1.20x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.20x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599220162-3ajf",
-      "timestamp": "09.33.40",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.22 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599228298-hjdu",
-      "timestamp": "09.33.48",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.24 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599236367-g510",
-      "timestamp": "09.33.56",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.22 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599244745-w7xw",
-      "timestamp": "09.34.04",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.26 (1.20x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.20x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599252783-dijz",
-      "timestamp": "09.34.12",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.24 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.69 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599261217-3xal",
-      "timestamp": "09.34.21",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.21 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599269090-u6m5",
-      "timestamp": "09.34.29",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + OTE + Killzone] (Skor 80/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.24 (1.19x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.19x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795599274622-6fd0",
-      "timestamp": "09.34.34",
-      "division": "[RING → AI-VETO]",
-      "message": "Proposal BUY M15 [OB-Retest + FVG-Tap + OTE + Killzone] (Skor 92/80) DITOLAK/VETO oleh AI Indikator: [MEJA 5 HYBRID ATR GUARD: BLOKIR] ATR M15 $10.28 (1.20x baseline · Plafon London $9.35) — ATR M15 ekstrem (1.20x baseline) berbahaya bagi SL $10 — AI Indikator VETO seluruh entry baru ICT-DMS Ring Squad. · Spread $0.50 melebihi batas sesi $0.48.",
-      "type": "warning"
-    },
-    {
-      "id": "ring-1795783499669-ue8k",
-      "timestamp": "12.44.59",
-      "division": "[RING-A1 QNA]",
-      "message": "Agent 1 berjalan ke Meja 7 (AI Indikator) untuk QnA sinkronisasi 90 detik · Pemicu: Sinkronisasi Awal Intraday M15 (BUY · London).",
-      "type": "cyber"
-    },
-    {
-      "id": "ring-1795783590373-odyo",
-      "timestamp": "12.46.30",
-      "division": "[RING-A1 QNA]",
-      "message": "Sesi QnA 90 detik Agent 1 ↔ AI Indikator selesai (Sinkronisasi Awal Intraday M15 (BUY · London)). Agent 1 kembali ke Trading Ring · Cooldown 5 menit aktif.",
-      "type": "info"
-    },
-    {
-      "id": "ring-1795783894523-aokt",
-      "timestamp": "12.51.34",
-      "division": "[RING-A6 SL-CAP]",
-      "message": "Penyesuaian SL Anchor OB ($66.86 → $9.45 · 0.72× ATR · Zona RBR ($3659.01)) agar setup BUY valid tetap terukur (RR 1:2 · Auto-Lot 0.01).",
-      "type": "info"
-    },
-    {
-      "id": "ring-1795783894524-8zi8",
-      "timestamp": "12.51.34",
-      "division": "[RING → AI-IND]",
-      "message": "Agent 1–6 melapor BUY Intraday M15 [MSS + Killzone] (Skor 76/60) → AI Indikator APPROVED [AMAN] · Anchor OB (SL CAPPED) SL $9.45 / TP RR 1:2 $18.90 · Auto-Lot 0.01.",
-      "type": "cyber"
-    },
-    {
-      "id": "ring-1795783894553-fhee",
-      "timestamp": "12.51.34",
-      "division": "[RING-EXEC LIVE]",
-      "message": "EKSEKUSI INTRADAY M15 \"ICT-DMS-RING\" BUY 0.01 lot @$3664.96 · Anchor OB SL $3655.51 (-$9.45) · TP RR 1:2 $3683.86 (+$18.90) · BE $3665.21 @ $3674.41 · Tiket #384687698801065984",
-      "type": "success"
+      "id": "audit-1796012890403-jda",
+      "ticketId": "6814206",
+      "direction": "BUY",
+      "lotSize": 0.01,
+      "entryPrice": 3664.71,
+      "closePrice": 2656.11,
+      "outcome": "LOSS",
+      "pnlUsd": -1008.6,
+      "setupSummary": "BUY Intraday M15 [MSS + Killzone]",
+      "detectedMistakePattern": "Entry M15 dilakukan sebelum Liquidity Sweep + MSS terkonfirmasi ganda.",
+      "adaptiveFeedback": "Agent 2–4: Naikkan ambang konfluensi (+6) & pastikan Sweep+MSS rapi sebelum lapor AI Indikator.",
+      "reportedToAiIndicator": true,
+      "aiIndicatorAck": "AI Indikator menerima audit LOSS Ring Squad: skor konfluensi disesuaikan bertahap (+6 pts) tanpa mengunci sesi.",
+      "auditedAt": "2026-11-30T04:28:10.403Z"
     }
   ],
-  "lastExecutionError": ""
+  "recentLogs": [
+    {
+      "id": "ring-1796014878648-5om4",
+      "timestamp": "05.01.18",
+      "division": "[RING-STAY AWAKE · ICT]",
+      "message": "ADX M15:44.6 (H4:26.5), DMS BUY (Diff 11.6 · ATR $13.99), ICT BUY BUY Intraday M15 [OB-Retest + OTE] (Skor 98/66 · SL $8.53 RR 1:2) [TIDAK DIEKSEKUSI KARENA TARGET/LIMIT]",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796014887759-mwfv",
+      "timestamp": "05.01.27",
+      "division": "[RING-STAY AWAKE · ICT]",
+      "message": "ADX M15:44.6 (H4:26.5), DMS BUY (Diff 11.6 · ATR $13.99), ICT BUY BUY Intraday M15 [OB-Retest + OTE] (Skor 98/66 · SL $8.25 RR 1:2) [TIDAK DIEKSEKUSI KARENA TARGET/LIMIT]",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796014897259-46u1",
+      "timestamp": "05.01.37",
+      "division": "[RING-STAY AWAKE · ICT]",
+      "message": "ADX M15:44.6 (H4:26.5), DMS BUY (Diff 11.7 · ATR $14.01), ICT BUY BUY Intraday M15 [OB-Retest + OTE] (Skor 98/66 · SL $7.90 RR 1:2) [TIDAK DIEKSEKUSI KARENA TARGET/LIMIT]",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796014904221-5b97",
+      "timestamp": "05.01.44",
+      "division": "[RING-STAY AWAKE · ICT]",
+      "message": "ADX M15:44.6 (H4:26.5), DMS BUY (Diff 11.7 · ATR $14.01), ICT BUY BUY Intraday M15 [OB-Retest + OTE] (Skor 98/66 · SL $8.69 RR 1:2) [TIDAK DIEKSEKUSI KARENA TARGET/LIMIT]",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796014912167-iea1",
+      "timestamp": "05.01.52",
+      "division": "[RING-STAY AWAKE · ICT]",
+      "message": "ADX M15:44.6 (H4:26.5), DMS BUY (Diff 11.8 · ATR $14.02), ICT BUY BUY Intraday M15 [OB-Retest + OTE] (Skor 98/66 · SL $7.88 RR 1:2) [TIDAK DIEKSEKUSI KARENA TARGET/LIMIT]",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796014920577-atz7",
+      "timestamp": "05.02.00",
+      "division": "[RING-STAY AWAKE · ICT]",
+      "message": "ADX M15:44.6 (H4:26.5), DMS BUY (Diff 11.8 · ATR $14.02), ICT BUY BUY Intraday M15 [OB-Retest + OTE] (Skor 98/66 · SL $7.73 RR 1:2) [TIDAK DIEKSEKUSI KARENA TARGET/LIMIT]",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796014928463-e866",
+      "timestamp": "05.02.08",
+      "division": "[RING-STAY AWAKE · ICT]",
+      "message": "ADX M15:44.7 (H4:26.5), DMS BUY (Diff 12.0 · ATR $14.06), ICT BUY · Skor 98/66 (STANDBY) [TIDAK DIEKSEKUSI KARENA TARGET/LIMIT]",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796014936528-i5om",
+      "timestamp": "05.02.16",
+      "division": "[RING → AI-IND]",
+      "message": "Agent 1–6 melapor BUY Intraday M15 [OB-Retest + OTE] (Skor 98/66) → AI Indikator APPROVED [AMAN] · Anchor OB SL $7.48 / TP RR 1:2 $10.47 · Auto-Lot 0.01.",
+      "type": "cyber"
+    },
+    {
+      "id": "ring-1796014936529-waqh",
+      "timestamp": "05.02.16",
+      "division": "[RING-STAY AWAKE · ICT]",
+      "message": "ADX M15:44.7 (H4:26.5), DMS BUY (Diff 12.3 · ATR $14.11), ICT BUY BUY Intraday M15 [OB-Retest + OTE] (Skor 98/66 · SL $7.48 RR 1:2) [TIDAK DIEKSEKUSI KARENA TARGET/LIMIT]",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796014944953-cjgm",
+      "timestamp": "05.02.24",
+      "division": "[RING-A1 QNA]",
+      "message": "Sesi QnA 90 detik Agent 1 ↔ AI Indikator selesai (Ganti Sesi (London → Asia)). Agent 1 kembali ke Trading Ring · Cooldown 5 menit aktif.",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796014944954-oc95",
+      "timestamp": "05.02.24",
+      "division": "[RING-STAY AWAKE · ICT]",
+      "message": "ADX M15:44.6 (H4:26.5), DMS BUY (Diff 11.9 · ATR $14.05), ICT BUY BUY Intraday M15 [OB-Retest + OTE] (Skor 98/66 · SL $7.14 RR 1:2) [TIDAK DIEKSEKUSI KARENA TARGET/LIMIT]",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796014953037-0ndf",
+      "timestamp": "05.02.33",
+      "division": "[RING-STAY AWAKE · ICT]",
+      "message": "ADX M15:44.6 (H4:26.5), DMS BUY (Diff 11.8 · ATR $14.04), ICT BUY BUY Intraday M15 [OB-Retest + OTE] (Skor 98/66 · SL $7.77 RR 1:2) [TIDAK DIEKSEKUSI KARENA TARGET/LIMIT]",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796014961584-6wi0",
+      "timestamp": "05.02.41",
+      "division": "[RING-STAY AWAKE · ICT]",
+      "message": "ADX M15:44.6 (H4:26.5), DMS BUY (Diff 11.5 · ATR $13.99), ICT BUY BUY Intraday M15 [OB-Retest + OTE] (Skor 98/66 · SL $7.63 RR 1:2) [TIDAK DIEKSEKUSI KARENA TARGET/LIMIT]",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796014970194-9sw5",
+      "timestamp": "05.02.50",
+      "division": "[RING-STAY AWAKE · ICT]",
+      "message": "ADX M15:44.6 (H4:26.5), DMS BUY (Diff 11.4 · ATR $13.97), ICT BUY BUY Intraday M15 [OB-Retest + OTE] (Skor 98/66 · SL $7.50 RR 1:2) [TIDAK DIEKSEKUSI KARENA TARGET/LIMIT]",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796014979030-gpix",
+      "timestamp": "05.02.59",
+      "division": "[RING-STAY AWAKE · ICT]",
+      "message": "ADX M15:44.6 (H4:26.5), DMS BUY (Diff 11.4 · ATR $13.97), ICT BUY BUY Intraday M15 [OB-Retest + OTE] (Skor 98/66 · SL $7.31 RR 1:2) [TIDAK DIEKSEKUSI KARENA TARGET/LIMIT]",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796014986901-2etz",
+      "timestamp": "05.03.06",
+      "division": "[RING-STAY AWAKE · ICT]",
+      "message": "ADX M15:44.5 (H4:26.5), DMS BUY (Diff 11.3 · ATR $13.94), ICT BUY · Skor 98/66 (STANDBY) [TIDAK DIEKSEKUSI KARENA TARGET/LIMIT]",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796014994855-oyos",
+      "timestamp": "05.03.14",
+      "division": "[RING → AI-IND]",
+      "message": "Agent 1–6 melapor BUY Intraday M15 [OB-Retest + OTE] (Skor 98/66) → AI Indikator APPROVED [AMAN] · Anchor OB SL $7.23 / TP RR 1:2 $10.12 · Auto-Lot 0.01.",
+      "type": "cyber"
+    },
+    {
+      "id": "ring-1796014994856-6e6h",
+      "timestamp": "05.03.14",
+      "division": "[RING-STAY AWAKE · ICT]",
+      "message": "ADX M15:44.5 (H4:26.5), DMS BUY (Diff 11.3 · ATR $13.94), ICT BUY BUY Intraday M15 [OB-Retest + OTE] (Skor 98/66 · SL $7.23 RR 1:2) [TIDAK DIEKSEKUSI KARENA TARGET/LIMIT]",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796015002849-jp1e",
+      "timestamp": "05.03.22",
+      "division": "[RING-STAY AWAKE · ICT]",
+      "message": "ADX M15:44.5 (H4:26.5), DMS BUY (Diff 11.2 · ATR $13.93), ICT BUY BUY Intraday M15 [OB-Retest + OTE] (Skor 98/66 · SL $6.97 RR 1:2) [TIDAK DIEKSEKUSI KARENA TARGET/LIMIT]",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796015010841-xhek",
+      "timestamp": "05.03.30",
+      "division": "[RING-STAY AWAKE · ICT]",
+      "message": "ADX M15:44.5 (H4:26.5), DMS BUY (Diff 11.2 · ATR $13.93), ICT BUY BUY Intraday M15 [OB-Retest + OTE] (Skor 98/66 · SL $6.96 RR 1:2) [TIDAK DIEKSEKUSI KARENA TARGET/LIMIT]",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796015018868-etri",
+      "timestamp": "05.03.38",
+      "division": "[RING-STAY AWAKE · ICT]",
+      "message": "ADX M15:44.5 (H4:26.5), DMS BUY (Diff 11.0 · ATR $13.90), ICT BUY BUY Intraday M15 [OB-Retest + OTE] (Skor 98/66 · SL $7.21 RR 1:2) [TIDAK DIEKSEKUSI KARENA TARGET/LIMIT]",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796015027499-5sph",
+      "timestamp": "05.03.47",
+      "division": "[RING-STAY AWAKE · ICT]",
+      "message": "ADX M15:44.5 (H4:26.5), DMS BUY (Diff 10.9 · ATR $13.89), ICT BUY BUY Intraday M15 [OB-Retest + OTE] (Skor 98/66 · SL $7.66 RR 1:2) [TIDAK DIEKSEKUSI KARENA TARGET/LIMIT]",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796015035392-gezq",
+      "timestamp": "05.03.55",
+      "division": "[RING-STAY AWAKE · ICT]",
+      "message": "ADX M15:44.5 (H4:26.5), DMS BUY (Diff 10.9 · ATR $13.89), ICT BUY BUY Intraday M15 [OB-Retest + OTE] (Skor 98/66 · SL $8.54 RR 1:2) [TIDAK DIEKSEKUSI KARENA TARGET/LIMIT]",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796015045060-k3rl",
+      "timestamp": "05.04.05",
+      "division": "[RING → AI-IND]",
+      "message": "Agent 1–6 melapor BUY Intraday M15 [OB-Retest + OTE] (Skor 98/66) → AI Indikator APPROVED [AMAN] · Anchor OB SL $8.52 / TP RR 1:2 $11.93 · Auto-Lot 0.01.",
+      "type": "cyber"
+    },
+    {
+      "id": "ring-1796015107875-p09t",
+      "timestamp": "05.05.07",
+      "division": "[RING-BIAS AKTIF]",
+      "message": "SELARAS (BULLISH): Makro H4/H1 (BULLISH) & Mikro M15 (BUY) sejalan — prioritas penuh.",
+      "type": "cyber"
+    },
+    {
+      "id": "ring-1796015107876-hvr3",
+      "timestamp": "05.05.07",
+      "division": "[RING-A5 OTE]",
+      "message": "Peta Struktur ICT M15 TERPENUHI (BUY · Zona DISCOUNT · OTE 67.2% · RETEST BULLISH OB): siap evaluasi konfluensi & AI Indikator.",
+      "type": "cyber"
+    },
+    {
+      "id": "ring-1796015107877-zcz1",
+      "timestamp": "05.05.07",
+      "division": "[RING → AI-IND]",
+      "message": "Agent 1–6 melapor BUY Intraday M15 [OB-Retest + OTE] (Skor 98/66) → AI Indikator APPROVED [AMAN] · Anchor OB SL $7.67 / TP RR 1:2 $10.74 · Auto-Lot 0.01.",
+      "type": "cyber"
+    },
+    {
+      "id": "ring-1796028593463-0czk",
+      "timestamp": "08.49.53",
+      "division": "[RING → AUTO-DECAY]",
+      "message": "Pelonggaran otomatis 15 menit (25%): adaptiveMinScoreBoost +6 → +4 pts (Min Skor 64) agar setup M15 tidak mati suri saat pasar sepi.",
+      "type": "cyber"
+    },
+    {
+      "id": "ring-1796028593464-h78t",
+      "timestamp": "08.49.53",
+      "division": "[RING-A1 QNA]",
+      "message": "Agent 1 berjalan ke Meja 7 (AI Indikator) untuk QnA sinkronisasi 90 detik · Pemicu: Ganti Sesi (Asia → London).",
+      "type": "cyber"
+    },
+    {
+      "id": "ring-1796028593466-zboy",
+      "timestamp": "08.49.53",
+      "division": "[RING-BIAS AKTIF]",
+      "message": "SELARAS (BULLISH): Makro H4/H1 (BULLISH) & Mikro M15 (BUY) sejalan — prioritas penuh.",
+      "type": "cyber"
+    },
+    {
+      "id": "ring-1796028593466-s7x2",
+      "timestamp": "08.49.53",
+      "division": "[RING-A5 OTE]",
+      "message": "Menunggu Trigger Peta Struktur ICT M15 (BUY · DISCOUNT 100.0%): belum menyentuh RETEST OB ($3672.60–$3688.90) / Sweet OTE 58–82% + Sweep/MSS. Agen Tim ICT ditahan menunggu pullback/retest sesuai Peta Struktur ICT M15.",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796028609495-lmgb",
+      "timestamp": "08.50.09",
+      "division": "[RING-A1 SYNERGY]",
+      "message": "Sinkronisasi Intraday M15 (M15_INTRADAY_QUALIFIED): BUY → SELL · Intraday M15 Qualified SELL: 6-TF HOLD/TRANSITION, ADX M15 (16.2≥15) & DI_Diff (3.6≥2.0) lolos · evaluasi skor normal aktif",
+      "type": "cyber"
+    },
+    {
+      "id": "ring-1796028609497-v4da",
+      "timestamp": "08.50.09",
+      "division": "[RING-EXHAUSTION]",
+      "message": "MOMENTUM_EXHAUSTED AKTIF (SELL): Ekstensi SELL 5.63× ATR · DR 100% + 2 konfirmasi pelemahan (ADX/DMS mulai melandai (slope M15 -0.62) · Tertahan zona lawan (RBS M15 $3651.10–$3654.15 (TESTED, jarak $2.90))). Entry baru Tim ICT arah SELL ditahan; setup valid arah BUY tetap diizinkan · posisi aktif & Tim OCO tidak diubah.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1796028609497-eafh",
+      "timestamp": "08.50.09",
+      "division": "[RING-BIAS AKTIF]",
+      "message": "KONFLIK SELEKTIF: Makro BULLISH vs Mikro M15 SELL — wajib struktur bersih/pullback & +6 skor.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1796028609497-na7w",
+      "timestamp": "08.50.09",
+      "division": "[RING-A5 OTE]",
+      "message": "Menunggu Peta Struktur ICT M15 (SELL): harga masih di zona DISCOUNT (OTE 0.0%), wajib masuk PREMIUM/OTE + RETEST OB ($3687.70–$3693.50) / TAP FVG ($3684.60–$3687.70) / Sweet OTE 58–82% + Sweep/MSS. Agen Tim ICT ditahan menunggu pullback/retest sesuai Peta Struktur ICT M15.",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796028688511-ueg4",
+      "timestamp": "08.51.28",
+      "division": "[RING-A1 QNA]",
+      "message": "Sesi QnA 90 detik Agent 1 ↔ AI Indikator selesai (Ganti Sesi (Asia → London)). Agent 1 kembali ke Trading Ring · Cooldown 5 menit aktif.",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796028973540-ukc8",
+      "timestamp": "08.56.13",
+      "division": "[RING-A1 SYNERGY]",
+      "message": "Sinkronisasi Intraday M15 (CONFLICT_HOLD): SELL → NEUTRAL · Konflik Arah: 6-TF BULLISH bertabrakan dengan ADX/DMS M15 SELL tanpa konfirmasi struktur bersih (ADX 15.7 · Diff 3.5)",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796028973541-gdg5",
+      "timestamp": "08.56.13",
+      "division": "[RING-BIAS AKTIF]",
+      "message": "NETRAL: Data aktif M15 belum membentuk arah bersih.",
+      "type": "cyber"
+    },
+    {
+      "id": "ring-1796029037445-hqvb",
+      "timestamp": "08.57.17",
+      "division": "[RING-A1 SYNERGY]",
+      "message": "Sinkronisasi Intraday M15 (M15_INTRADAY_QUALIFIED): NEUTRAL → SELL · Selektif Intraday M15 SELL (berseberangan konteks 6-TF BULLISH): M15 ADX 15.7 · Diff 3.6 + struktur bersih M15 LH_LL · BOS_BEAR · H1 HH_HL di London",
+      "type": "cyber"
+    },
+    {
+      "id": "ring-1796029037450-fw18",
+      "timestamp": "08.57.17",
+      "division": "[RING-A1 QNA]",
+      "message": "Agent 1 berjalan ke Meja 7 (AI Indikator) untuk QnA sinkronisasi 90 detik · Pemicu: Perubahan Bias/Struktur (SELL · M15_INTRADAY_QUALIFIED).",
+      "type": "cyber"
+    },
+    {
+      "id": "ring-1796029037451-1r2g",
+      "timestamp": "08.57.17",
+      "division": "[RING-BIAS AKTIF]",
+      "message": "KONFLIK SELEKTIF: Makro BULLISH vs Mikro M15 SELL — wajib struktur bersih/pullback & +6 skor.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1796029102964-ut4o",
+      "timestamp": "08.58.22",
+      "division": "[RING-A1 SYNERGY]",
+      "message": "Sinkronisasi Intraday M15 (CONFLICT_HOLD): SELL → NEUTRAL · Konflik Arah: 6-TF BULLISH bertabrakan dengan ADX/DMS M15 SELL tanpa konfirmasi struktur bersih (ADX 15.7 · Diff 3.5)",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796029102965-2kbt",
+      "timestamp": "08.58.22",
+      "division": "[RING-BIAS AKTIF]",
+      "message": "NETRAL: Data aktif M15 belum membentuk arah bersih.",
+      "type": "cyber"
+    },
+    {
+      "id": "ring-1796029119645-7rf2",
+      "timestamp": "08.58.39",
+      "division": "[RING-A1 SYNERGY]",
+      "message": "Sinkronisasi Intraday M15 (M15_INTRADAY_QUALIFIED): NEUTRAL → SELL · Selektif Intraday M15 SELL (berseberangan konteks 6-TF BULLISH): M15 ADX 15.7 · Diff 3.5 + struktur bersih M15 LH_LL · BOS_BEAR · H1 HH_HL di London",
+      "type": "cyber"
+    },
+    {
+      "id": "ring-1796029119646-6j50",
+      "timestamp": "08.58.39",
+      "division": "[RING-BIAS AKTIF]",
+      "message": "KONFLIK SELEKTIF: Makro BULLISH vs Mikro M15 SELL — wajib struktur bersih/pullback & +6 skor.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1796029127986-bnfz",
+      "timestamp": "08.58.47",
+      "division": "[RING-A1 QNA]",
+      "message": "Sesi QnA 90 detik Agent 1 ↔ AI Indikator selesai (Perubahan Bias/Struktur (SELL · M15_INTRADAY_QUALIFIED)). Agent 1 kembali ke Trading Ring · Cooldown 5 menit aktif.",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796029135959-7vwo",
+      "timestamp": "08.58.55",
+      "division": "[RING-A1 SYNERGY]",
+      "message": "Sinkronisasi Intraday M15 (CONFLICT_HOLD): SELL → NEUTRAL · Konflik Arah: 6-TF BULLISH bertabrakan dengan ADX/DMS M15 SELL tanpa konfirmasi struktur bersih (ADX 15.7 · Diff 3.5)",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796029135960-zxe2",
+      "timestamp": "08.58.55",
+      "division": "[RING-BIAS AKTIF]",
+      "message": "NETRAL: Data aktif M15 belum membentuk arah bersih.",
+      "type": "cyber"
+    },
+    {
+      "id": "ring-1796029200742-h3ky",
+      "timestamp": "09.00.00",
+      "division": "[RING-A1 SYNERGY]",
+      "message": "Sinkronisasi Intraday M15 (M15_INTRADAY_QUALIFIED): NEUTRAL → SELL · Selektif Intraday M15 SELL (berseberangan konteks 6-TF BULLISH): M15 ADX 15.4 · Diff 2.8 + struktur bersih M15 LH_LL · BOS_BEAR · H1 HH_HL di London",
+      "type": "cyber"
+    },
+    {
+      "id": "ring-1796029200743-1gk6",
+      "timestamp": "09.00.00",
+      "division": "[RING-BIAS AKTIF]",
+      "message": "KONFLIK SELEKTIF: Makro BULLISH vs Mikro M15 SELL — wajib struktur bersih/pullback & +6 skor.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1796029208892-in20",
+      "timestamp": "09.00.08",
+      "division": "[RING-A1 SYNERGY]",
+      "message": "Sinkronisasi Intraday M15 (CONFLICT_HOLD): SELL → NEUTRAL · Konflik Arah: 6-TF BULLISH bertabrakan dengan ADX/DMS M15 SELL tanpa konfirmasi struktur bersih (ADX 15.4 · Diff 2.7)",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796029208892-z4c6",
+      "timestamp": "09.00.08",
+      "division": "[RING-BIAS AKTIF]",
+      "message": "NETRAL: Data aktif M15 belum membentuk arah bersih.",
+      "type": "cyber"
+    },
+    {
+      "id": "ring-1796029308459-40xf",
+      "timestamp": "09.01.48",
+      "division": "[RING-A1 SYNERGY]",
+      "message": "Sinkronisasi Intraday M15 (M15_INTRADAY_QUALIFIED): NEUTRAL → SELL · Selektif Intraday M15 SELL (berseberangan konteks 6-TF BULLISH): M15 ADX 15.4 · Diff 2.8 + struktur bersih M15 LH_LL · BOS_BEAR · H1 HH_HL di London",
+      "type": "cyber"
+    },
+    {
+      "id": "ring-1796029308462-3et2",
+      "timestamp": "09.01.48",
+      "division": "[RING-BIAS AKTIF]",
+      "message": "KONFLIK SELEKTIF: Makro BULLISH vs Mikro M15 SELL — wajib struktur bersih/pullback & +6 skor.",
+      "type": "warning"
+    },
+    {
+      "id": "ring-1796029316574-5cna",
+      "timestamp": "09.01.56",
+      "division": "[RING-A1 SYNERGY]",
+      "message": "Sinkronisasi Intraday M15 (CONFLICT_HOLD): SELL → NEUTRAL · Konflik Arah: 6-TF BULLISH bertabrakan dengan ADX/DMS M15 SELL tanpa konfirmasi struktur bersih (ADX 15.4 · Diff 2.7)",
+      "type": "info"
+    },
+    {
+      "id": "ring-1796029316575-v23a",
+      "timestamp": "09.01.56",
+      "division": "[RING-BIAS AKTIF]",
+      "message": "NETRAL: Data aktif M15 belum membentuk arah bersih.",
+      "type": "cyber"
+    },
+    {
+      "id": "ring-1796029458415-we0a",
+      "timestamp": "09.04.18",
+      "division": "[RING-A1 QNA]",
+      "message": "Agent 1 berjalan ke Meja 7 (AI Indikator) untuk QnA sinkronisasi 90 detik · Pemicu: Perubahan Bias/Struktur (NEUTRAL · CONFLICT_HOLD).",
+      "type": "cyber"
+    },
+    {
+      "id": "ring-1796029483666-htyq",
+      "timestamp": "09.04.43",
+      "division": "[RING-BIAS AKTIF]",
+      "message": "NETRAL: Data aktif M15 belum membentuk arah bersih.",
+      "type": "cyber"
+    },
+    {
+      "id": "ring-1796029499413-5weq",
+      "timestamp": "09.04.59",
+      "division": "[RING → AUTO-DECAY]",
+      "message": "Pelonggaran otomatis 15 menit (25%): adaptiveMinScoreBoost +4 → +2 pts (Min Skor 62) agar setup M15 tidak mati suri saat pasar sepi.",
+      "type": "cyber"
+    },
+    {
+      "id": "ring-1796029549661-z7pn",
+      "timestamp": "09.05.49",
+      "division": "[RING-A1 QNA]",
+      "message": "Sesi QnA 90 detik Agent 1 ↔ AI Indikator selesai (Perubahan Bias/Struktur (NEUTRAL · CONFLICT_HOLD)). Agent 1 kembali ke Trading Ring · Cooldown 5 menit aktif.",
+      "type": "info"
+    }
+  ],
+  "lastExecutionError": "",
+  "lastStableRrRatio": 1.4,
+  "lastStableAvgRange20Usd": 14.2,
+  "rrCandidateRatio": null,
+  "rrCandidateCandleSec": 0,
+  "rrCandidateConfirmCount": 0
 }
